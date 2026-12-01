@@ -12,20 +12,27 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const model = genAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
 
 // Fungsi pembantu untuk membalas pesan ke Telegram
-async function sendTelegramMessage(chatId, text) {
+async function sendTelegramMessage(chatId, text, parseMode = 'Markdown') {
   const url = `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  const payload = {
+    chat_id: chatId,
+    text: text,
+  };
+
+  if (parseMode) {
+    payload.parse_mode = parseMode;
+  }
+
   await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text: text,
-      parse_mode: 'Markdown',
-    }),
+    body: JSON.stringify(payload),
   });
 }
 
 export async function POST(req) {
+  let chatId = null;
+
   try {
     const body = await req.json();
 
@@ -34,7 +41,7 @@ export async function POST(req) {
       return NextResponse.json({ ok: true });
     }
 
-    const chatId = body.message.chat.id;
+    chatId = body.message.chat.id;
     const userText = body.message.text;
 
     // Keamanan: Tolak pesan jika bukan dari Chat ID milikmu
@@ -63,10 +70,10 @@ export async function POST(req) {
     }
 
     Aturan Logika:
-- Jika pesan bermakna memindahkan uang tunai ke rekening bank, menabung, atau investasi, gunakan tipe "menabung" dan kategori "Tabungan & Investasi".
-- Jika membelanjakan/mengeluarkan uang, gunakan tipe "pengeluaran".
-- Jika menerima uang tunai/pendapatan, gunakan tipe "pemasukan" dan kategori "Pemasukan".
-- Jika pesan tidak mengandung transaksi keuangan sama sekali, kembalikan: {"error": "invalid"}
+    - Jika pesan bermakna memindahkan uang tunai ke rekening bank, menabung, atau investasi, gunakan tipe "menabung" dan kategori "Tabungan & Investasi".
+    - Jika membelanjakan/mengeluarkan uang, gunakan tipe "pengeluaran".
+    - Jika menerima uang tunai/pendapatan, gunakan tipe "pemasukan" dan kategori "Pemasukan".
+    - Jika pesan tidak mengandung transaksi keuangan sama sekali, kembalikan: {"error": "invalid"}
 
     Pesan pengguna: "${userText}"
     `;
@@ -93,7 +100,9 @@ export async function POST(req) {
       },
     ]);
 
-    if (dbError) throw dbError;
+    if (dbError) {
+      throw new Error(`Database Error: ${dbError.message}`);
+    }
 
     const formatRp = new Intl.NumberFormat('id-ID', {
       style: 'currency',
@@ -116,6 +125,17 @@ export async function POST(req) {
     return NextResponse.json({ ok: true });
   } catch (error) {
     console.error('Webhook Error:', error);
+
+    if (chatId) {
+      const errorDetail = error?.message || String(error);
+      // Dikirim tanpa format Markdown agar karakter khusus pada pesan error tidak gagal terkirim
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ Terjadi Error pada Server:\n\n${errorDetail}`,
+        null
+      );
+    }
+
     return NextResponse.json({ ok: true });
   }
 }
