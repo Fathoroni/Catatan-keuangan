@@ -43,7 +43,8 @@ function formatRupiah(nominal) {
   }).format(Number(nominal) || 0);
 }
 
-function getStartDateWIB(periode) {
+// Dipanggil hanya di dalam effect/event handler agar aman dari prerender Next.js 16
+function computeStartDateWIB(periode) {
   const now = new Date();
   const wibOffsetMs = 7 * 60 * 60 * 1000;
   const wibNow = new Date(now.getTime() + wibOffsetMs);
@@ -75,9 +76,10 @@ export default function DashboardKasTunai() {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
-  // Data transaksi & anggaran
+  // Data transaksi, anggaran, dan batas waktu reset WIB
   const [transactions, setTransactions] = useState([]);
   const [budgets, setBudgets] = useState([]);
+  const [startDates, setStartDates] = useState({ harian: null, bulanan: null });
   const [loadingData, setLoadingData] = useState(false);
 
   // State form transaksi baru
@@ -114,6 +116,12 @@ export default function DashboardKasTunai() {
   const fetchAllData = useCallback(async () => {
     if (!session) return;
     setLoadingData(true);
+
+    // Hitung waktu reset harian & bulanan WIB di sisi client
+    setStartDates({
+      harian: computeStartDateWIB('harian'),
+      bulanan: computeStartDateWIB('bulanan'),
+    });
 
     const [txRes, budgetRes] = await Promise.all([
       supabase
@@ -274,16 +282,18 @@ export default function DashboardKasTunai() {
     const found = budgets.find((b) => b.kategori === kat);
     const limit = found ? Number(found.nominal_limit) : 0;
     const periode = found ? found.periode : kat === 'Fun Money' ? 'harian' : 'bulanan';
-    const startIso = getStartDateWIB(periode);
+    const startIso = startDates[periode];
 
-    const terpakai = transactions
-      .filter(
-        (tx) =>
-          tx.tipe === 'pengeluaran' &&
-          tx.kategori === kat &&
-          tx.created_at >= startIso
-      )
-      .reduce((sum, tx) => sum + (Number(tx.nominal) || 0), 0);
+    const terpakai = startIso
+      ? transactions
+          .filter(
+            (tx) =>
+              tx.tipe === 'pengeluaran' &&
+              tx.kategori === kat &&
+              tx.created_at >= startIso
+          )
+          .reduce((sum, tx) => sum + (Number(tx.nominal) || 0), 0)
+      : 0;
 
     const sisa = limit - terpakai;
     const persentase = limit > 0 ? Math.min(Math.round((terpakai / limit) * 100), 100) : 0;
