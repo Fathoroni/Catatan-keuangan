@@ -1,38 +1,19 @@
-'use client';
-
-import { useState, useEffect, useCallback } from 'react';
+import { NextResponse } from 'next/server';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 import { createClient } from '@supabase/supabase-js';
 
-const supabase = createClient(
+const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-const POS_OPTIONS = [
-  {
-    kategori: 'Fun Money',
-    tipe: 'pengeluaran',
-    label: '🎉 Fun Money (Jajan)',
-    badgeClass: 'bg-amber-100 text-amber-800 border-amber-200',
-  },
-  {
-    kategori: 'Kebutuhan',
-    tipe: 'pengeluaran',
-    label: '🛒 Kebutuhan',
-    badgeClass: 'bg-rose-100 text-rose-800 border-rose-200',
-  },
-  {
-    kategori: 'Uang Masuk',
-    tipe: 'pemasukan',
-    label: '🟢 Uang Masuk',
-    badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
-  },
-  {
-    kategori: 'Uang Tabungan',
-    tipe: 'menabung',
-    label: '🔵 Uang Tabungan',
-    badgeClass: 'bg-sky-100 text-sky-800 border-sky-200',
-  },
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+
+const GEMINI_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.8-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
 ];
 
 function formatRupiah(nominal) {
@@ -43,6 +24,7 @@ function formatRupiah(nominal) {
   }).format(Number(nominal) || 0);
 }
 
+// Menghitung awal hari atau awal bulan berdasarkan zona waktu WIB (UTC+7)
 function getStartDateWIB(periode) {
   const now = new Date();
   const wibOffsetMs = 7 * 60 * 60 * 1000;
@@ -56,717 +38,229 @@ function getStartDateWIB(periode) {
   return new Date(wibNow.getTime() - wibOffsetMs).toISOString();
 }
 
-function formatTanggalWIB(isoString) {
-  if (!isoString) return '-';
-  return new Date(isoString).toLocaleString('id-ID', {
-    timeZone: 'Asia/Jakarta',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+// Pemetaan kata kunci perintah /limit ke kategori baku
+function mapKeywordToCategory(keyword) {
+  const k = keyword.toLowerCase();
+  if (/(fun|jajan|kopi|hiburan|main)/.test(k)) return 'Fun Money';
+  if (/(kebutuhan|belanja|bulanan|bensin|pokok|wajib|lain)/.test(k)) return 'Kebutuhan';
+  return null;
 }
 
-export default function DashboardKasTunai() {
-  const [session, setSession] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [authError, setAuthError] = useState('');
+// Ekstraksi angka nominal (mendukung format 15rb, 15k, 1.5jt, 15000)
+function extractNominal(text) {
+  const regex = /(\d+(?:[.,]\d+)?)\s*(jt|juta|rb|ribu|k)?\b/gi;
+  const matches = [...text.matchAll(regex)];
+  let bestMatch = null;
+  let nominal = 0;
 
-  // Data transaksi & anggaran
-  const [transactions, setTransactions] = useState([]);
-  const [budgets, setBudgets] = useState([]);
-  const [loadingData, setLoadingData] = useState(false);
+  for (const m of matches) {
+    const rawNum = m[1];
+    const unit = (m[2] || '').toLowerCase();
+    let val = 0;
 
-  // State form transaksi baru
-  const [selectedKategori, setSelectedKategori] = useState('Fun Money');
-  const [nominalInput, setNominalInput] = useState('');
-  const [deskripsiInput, setDeskripsiInput] = useState('');
-  const [submittingTx, setSubmittingTx] = useState(false);
-
-  // State form atur jatah (Fun Money / Kebutuhan)
-  const [budgetKategori, setBudgetKategori] = useState('Fun Money');
-  const [budgetNominal, setBudgetNominal] = useState('');
-  const [budgetPeriode, setBudgetPeriode] = useState('harian');
-  const [savingBudget, setSavingBudget] = useState(false);
-  const [budgetNotif, setBudgetNotif] = useState('');
-
-  // Filter riwayat transaksi
-  const [filterPos, setFilterPos] = useState('Semua');
-
-  // Cek sesi login Supabase
-  useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
-      setAuthLoading(false);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-    });
-
-    return () => subscription.unsubscribe();
-  }, []);
-
-  // Ambil data transaksi & anggaran
-  const fetchAllData = useCallback(async () => {
-    if (!session) return;
-    setLoadingData(true);
-
-    const [txRes, budgetRes] = await Promise.all([
-      supabase
-        .from('kas_tunai')
-        .select('*')
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('anggaran_kategori')
-        .select('*')
-        .order('kategori', { ascending: true }),
-    ]);
-
-    if (!txRes.error && txRes.data) {
-      setTransactions(txRes.data);
-    }
-    if (!budgetRes.error && budgetRes.data) {
-      setBudgets(budgetRes.data);
-    }
-
-    setLoadingData(false);
-  }, [session]);
-
-  useEffect(() => {
-    if (!session) return;
-    fetchAllData();
-
-    // Sinkronisasi otomatis real-time saat ada pesan masuk dari bot Telegram
-    const channel = supabase
-      .channel('kas-tunai-realtime')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'kas_tunai' },
-        () => fetchAllData()
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'anggaran_kategori' },
-        () => fetchAllData()
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [session, fetchAllData]);
-
-  async function handleLogin(e) {
-    e.preventDefault();
-    setAuthError('');
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) {
-      setAuthError('Email atau password salah.');
-    }
-  }
-
-  async function handleLogout() {
-    await supabase.auth.signOut();
-  }
-
-  async function handleAddTransaction(e) {
-    e.preventDefault();
-    const nominal = parseInt(nominalInput.replace(/\D/g, ''), 10);
-    if (!nominal || nominal <= 0 || !deskripsiInput.trim()) return;
-
-    const posObj =
-      POS_OPTIONS.find((item) => item.kategori === selectedKategori) || POS_OPTIONS[0];
-
-    setSubmittingTx(true);
-    const { error } = await supabase.from('kas_tunai').insert([
-      {
-        nominal,
-        kategori: posObj.kategori,
-        tipe: posObj.tipe,
-        deskripsi: deskripsiInput.trim(),
-      },
-    ]);
-
-    if (!error) {
-      setNominalInput('');
-      setDeskripsiInput('');
-      await fetchAllData();
-    }
-    setSubmittingTx(false);
-  }
-
-  async function handleDeleteTransaction(id) {
-    const { error } = await supabase.from('kas_tunai').delete().eq('id', id);
-    if (!error) {
-      await fetchAllData();
-    }
-  }
-
-  async function handleSaveBudget(e) {
-    e.preventDefault();
-    const nominal = parseInt(budgetNominal.replace(/\D/g, ''), 10);
-    if (!nominal || nominal < 100) return;
-
-    setSavingBudget(true);
-    setBudgetNotif('');
-
-    const { error } = await supabase.from('anggaran_kategori').upsert(
-      {
-        kategori: budgetKategori,
-        nominal_limit: nominal,
-        periode: budgetPeriode,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'kategori' }
-    );
-
-    if (!error) {
-      setBudgetNominal('');
-      setBudgetNotif(`Jatah ${budgetKategori} berhasil diperbarui!`);
-      await fetchAllData();
-      setTimeout(() => setBudgetNotif(''), 3000);
-    }
-    setSavingBudget(false);
-  }
-
-  async function handleDeleteBudget(kategori) {
-    const { error } = await supabase
-      .from('anggaran_kategori')
-      .delete()
-      .eq('kategori', kategori);
-
-    if (!error) {
-      setBudgetNotif(`Batas ${kategori} dihapus.`);
-      await fetchAllData();
-      setTimeout(() => setBudgetNotif(''), 3000);
-    }
-  }
-
-  function handlePrefillBudget(kategori, existingBudget) {
-    setBudgetKategori(kategori);
-    if (existingBudget) {
-      setBudgetNominal(String(existingBudget.nominal_limit));
-      setBudgetPeriode(existingBudget.periode);
+    if (unit === 'jt' || unit === 'juta') {
+      val = Math.round(parseFloat(rawNum.replace(',', '.')) * 1_000_000);
+    } else if (unit === 'rb' || unit === 'ribu' || unit === 'k') {
+      val = Math.round(parseFloat(rawNum.replace(',', '.')) * 1_000);
     } else {
-      setBudgetNominal('');
-      setBudgetPeriode(kategori === 'Fun Money' ? 'harian' : 'bulanan');
+      val = parseInt(rawNum.replace(/[.,]/g, ''), 10);
+    }
+
+    if (val >= 100 && (!bestMatch || unit || val > nominal)) {
+      bestMatch = m[0];
+      nominal = val;
     }
   }
 
-  // Hitung ringkasan saldo
-  let totalUangMasuk = 0;
-  let totalPengeluaran = 0;
-  let totalUangTabungan = 0;
-
-  for (const tx of transactions) {
-    const val = Number(tx.nominal) || 0;
-    if (tx.tipe === 'pemasukan') totalUangMasuk += val;
-    else if (tx.tipe === 'pengeluaran') totalPengeluaran += val;
-    else if (tx.tipe === 'menabung') totalUangTabungan += val;
-  }
-
-  const sisaKasTunai = totalUangMasuk - totalPengeluaran - totalUangTabungan;
-
-  // Hitung pemakaian anggaran untuk Fun Money & Kebutuhan
-  const targetCategories = ['Fun Money', 'Kebutuhan'];
-  const budgetCards = targetCategories.map((kat) => {
-    const found = budgets.find((b) => b.kategori === kat);
-    const limit = found ? Number(found.nominal_limit) : 0;
-    const periode = found ? found.periode : kat === 'Fun Money' ? 'harian' : 'bulanan';
-    const startIso = getStartDateWIB(periode);
-
-    const terpakai = transactions
-      .filter(
-        (tx) =>
-          tx.tipe === 'pengeluaran' &&
-          tx.kategori === kat &&
-          tx.created_at >= startIso
-      )
-      .reduce((sum, tx) => sum + (Number(tx.nominal) || 0), 0);
-
-    const sisa = limit - terpakai;
-    const persentase = limit > 0 ? Math.min(Math.round((terpakai / limit) * 100), 100) : 0;
-    const isOver = limit > 0 && terpakai > limit;
-    const isWarning = limit > 0 && !isOver && terpakai >= limit * 0.8;
-
-    return {
-      kategori: kat,
-      found,
-      limit,
-      periode,
-      terpakai,
-      sisa,
-      persentase,
-      isOver,
-      isWarning,
-    };
-  });
-
-  const filteredTransactions =
-    filterPos === 'Semua'
-      ? transactions
-      : transactions.filter((tx) => tx.kategori === filterPos);
-
-  if (authLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
-        Memuat aplikasi...
-      </div>
-    );
-  }
-
-  if (!session) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 px-4">
-        <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
-          <h1 className="text-xl font-bold text-slate-900">Kas Tunai</h1>
-          <p className="text-sm text-slate-500 mt-1 mb-6">
-            Masuk untuk mengelola catatan dan jatah anggaran.
-          </p>
-
-          {authError && (
-            <div className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
-              {authError}
-            </div>
-          )}
-
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Email
-              </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="nama@email.com"
-                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-              />
-            </div>
-            <button
-              type="submit"
-              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-xl transition"
-            >
-              Masuk
-            </button>
-          </form>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-sm">
-              Rp
-            </div>
-            <div>
-              <h1 className="text-base font-bold leading-tight">Kas Tunai</h1>
-              <p className="text-[11px] text-slate-500">Terhubung Bot Telegram</p>
-            </div>
-          </div>
-
-          <button
-            onClick={handleLogout}
-            className="text-xs font-medium text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition"
-          >
-            Keluar
-          </button>
-        </div>
-      </header>
-
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
-        {/* Ringkasan Saldo 4 Kartu */}
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          <div className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-sm">
-            <p className="text-xs text-slate-300">Sisa Kas Tunai</p>
-            <p className="text-lg sm:text-xl font-bold mt-1 tracking-tight">
-              {formatRupiah(sisaKasTunai)}
-            </p>
-            <p className="text-[11px] text-slate-400 mt-2">Uang fisik tersedia</p>
-          </div>
-
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <p className="text-xs text-slate-500">Uang Tabungan</p>
-            <p className="text-lg sm:text-xl font-bold text-sky-700 mt-1 tracking-tight">
-              {formatRupiah(totalUangTabungan)}
-            </p>
-            <p className="text-[11px] text-slate-400 mt-2">Tersimpan di rekening</p>
-          </div>
-
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <p className="text-xs text-slate-500">Total Uang Masuk</p>
-            <p className="text-lg sm:text-xl font-bold text-emerald-700 mt-1 tracking-tight">
-              {formatRupiah(totalUangMasuk)}
-            </p>
-            <p className="text-[11px] text-slate-400 mt-2">Akumulasi pemasukan</p>
-          </div>
-
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
-            <p className="text-xs text-slate-500">Total Pengeluaran</p>
-            <p className="text-lg sm:text-xl font-bold text-rose-700 mt-1 tracking-tight">
-              {formatRupiah(totalPengeluaran)}
-            </p>
-            <p className="text-[11px] text-slate-400 mt-2">Fun Money & Kebutuhan</p>
-          </div>
-        </section>
-
-        {/* Monitoring & Pengaturan Jatah Anggaran */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
-            <div>
-              <h2 className="text-base font-bold text-slate-900">
-                Jatah & Batas Pengeluaran
-              </h2>
-              <p className="text-xs text-slate-500">
-                Pantau sisa jatah Fun Money (jajan) dan Kebutuhan secara otomatis.
-              </p>
-            </div>
-            {budgetNotif && (
-              <span className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
-                {budgetNotif}
-              </span>
-            )}
-          </div>
-
-          {/* Progress Bars */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-            {budgetCards.map((card) => {
-              const barColor = card.isOver
-                ? 'bg-rose-600'
-                : card.isWarning
-                ? 'bg-amber-500'
-                : 'bg-emerald-600';
-
-              return (
-                <div
-                  key={card.kategori}
-                  className="border border-slate-200 rounded-xl p-4 bg-slate-50/60"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-slate-900">
-                          {card.kategori === 'Fun Money'
-                            ? '🎉 Fun Money (Jajan)'
-                            : '🛒 Kebutuhan'}
-                        </span>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600 capitalize">
-                          {card.periode}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 mt-1">
-                        {card.limit > 0
-                          ? `Terpakai ${formatRupiah(card.terpakai)} dari ${formatRupiah(card.limit)}`
-                          : 'Belum ada jatah yang diatur'}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handlePrefillBudget(card.kategori, card.found)}
-                        className="text-xs font-medium text-slate-700 hover:text-slate-900 underline"
-                      >
-                        Atur
-                      </button>
-                      {card.limit > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteBudget(card.kategori)}
-                          className="text-xs text-rose-500 hover:text-rose-700"
-                        >
-                          Hapus
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden mt-3">
-                    <div
-                      className={`h-full transition-all duration-300 ${barColor}`}
-                      style={{ width: `${card.persentase}%` }}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between text-xs mt-2">
-                    <span className="text-slate-500">
-                      {card.limit > 0 ? `${card.persentase}% terpakai` : '-'}
-                    </span>
-                    {card.limit > 0 && (
-                      <span
-                        className={`font-semibold ${
-                          card.isOver
-                            ? 'text-rose-600'
-                            : card.isWarning
-                            ? 'text-amber-700'
-                            : 'text-emerald-700'
-                        }`}
-                      >
-                        {card.isOver
-                          ? `Over ${formatRupiah(Math.abs(card.sisa))}`
-                          : `Sisa ${formatRupiah(card.sisa)}`}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Form Input Jatah Baru */}
-          <form
-            onSubmit={handleSaveBudget}
-            className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
-          >
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Pilih Pos
-              </label>
-              <select
-                value={budgetKategori}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setBudgetKategori(val);
-                  setBudgetPeriode(val === 'Fun Money' ? 'harian' : 'bulanan');
-                }}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-              >
-                <option value="Fun Money">Fun Money (Jajan)</option>
-                <option value="Kebutuhan">Kebutuhan</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Nominal Jatah (Rp)
-              </label>
-              <input
-                type="number"
-                min="100"
-                required
-                value={budgetNominal}
-                onChange={(e) => setBudgetNominal(e.target.value)}
-                placeholder="Contoh: 15000"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Siklus Reset
-              </label>
-              <select
-                value={budgetPeriode}
-                onChange={(e) => setBudgetPeriode(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-              >
-                <option value="harian">Harian (Reset tiap 00.00)</option>
-                <option value="bulanan">Bulanan (Reset tiap tgl 1)</option>
-              </select>
-            </div>
-
-            <button
-              type="submit"
-              disabled={savingBudget}
-              className="w-full py-2 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-xl transition"
-            >
-              {savingBudget ? 'Menyimpan...' : 'Simpan Jatah'}
-            </button>
-          </form>
-        </section>
-
-        {/* Grid Bawah: Form Catat Transaksi + Riwayat */}
-        <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 h-fit">
-            <h2 className="text-base font-bold text-slate-900 mb-1">
-              Catat Transaksi
-            </h2>
-            <p className="text-xs text-slate-500 mb-4">
-              Input manual selain lewat bot Telegram.
-            </p>
-
-            <form onSubmit={handleAddTransaction} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Pos Kategori
-                </label>
-                <select
-                  value={selectedKategori}
-                  onChange={(e) => setSelectedKategori(e.target.value)}
-                  className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-                >
-                  {POS_OPTIONS.map((opt) => (
-                    <option key={opt.kategori} value={opt.kategori}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Nominal (Rp)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  required
-                  value={nominalInput}
-                  onChange={(e) => setNominalInput(e.target.value)}
-                  placeholder="15000"
-                  className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Keterangan
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={deskripsiInput}
-                  onChange={(e) => setDeskripsiInput(e.target.value)}
-                  placeholder="Contoh: Beli es kopi susu"
-                  className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={submittingTx}
-                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-xl transition"
-              >
-                {submittingTx ? 'Menyimpan...' : '+ Simpan Transaksi'}
-              </button>
-            </form>
-          </div>
-
-          <div className="lg:col-span-2 bg-white border border-slate-200 rounded-2xl p-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-              <h2 className="text-base font-bold text-slate-900">
-                Riwayat Transaksi
-              </h2>
-
-              <div className="flex flex-wrap gap-1.5">
-                {['Semua', 'Fun Money', 'Kebutuhan', 'Uang Masuk', 'Uang Tabungan'].map(
-                  (tab) => (
-                    <button
-                      key={tab}
-                      type="button"
-                      onClick={() => setFilterPos(tab)}
-                      className={`text-xs px-2.5 py-1 rounded-lg border transition ${
-                        filterPos === tab
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      {tab}
-                    </button>
-                  )
-                )}
-              </div>
-            </div>
-
-            {loadingData ? (
-              <p className="text-xs text-slate-500 py-8 text-center">
-                Memuat data transaksi...
-              </p>
-            ) : filteredTransactions.length === 0 ? (
-              <p className="text-xs text-slate-500 py-8 text-center">
-                Belum ada catatan transaksi pada pos ini.
-              </p>
-            ) : (
-              <div className="divide-y divide-slate-100">
-                {filteredTransactions.map((tx) => {
-                  const matchedPos = POS_OPTIONS.find(
-                    (p) => p.kategori === tx.kategori
-                  );
-                  const badgeStyle = matchedPos
-                    ? matchedPos.badgeClass
-                    : 'bg-slate-100 text-slate-700 border-slate-200';
-
-                  const amountColor =
-                    tx.tipe === 'pemasukan'
-                      ? 'text-emerald-700'
-                      : tx.tipe === 'menabung'
-                      ? 'text-sky-700'
-                      : 'text-slate-900';
-
-                  const prefix =
-                    tx.tipe === 'pemasukan'
-                      ? '+'
-                      : tx.tipe === 'menabung'
-                      ? '→ '
-                      : '-';
-
-                  return (
-                    <div
-                      key={tx.id}
-                      className="py-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span
-                            className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${badgeStyle}`}
-                          >
-                            {tx.kategori}
-                          </span>
-                          <span className="text-[11px] text-slate-400">
-                            {formatTanggalWIB(tx.created_at)}
-                          </span>
-                        </div>
-                        <p className="text-sm font-medium text-slate-800 truncate mt-1">
-                          {tx.deskripsi}
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className={`text-sm font-bold ${amountColor}`}>
-                          {prefix}
-                          {formatRupiah(tx.nominal)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteTransaction(tx.id)}
-                          title="Hapus transaksi"
-                          className="text-xs text-slate-400 hover:text-rose-600 px-1.5 py-1 rounded transition"
-                        >
-                          Hapus
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </section>
-      </main>
-    </div>
-  );
+  return { bestMatch, nominal };
 }
+
+// Hitung status pemakaian anggaran per kategori
+async function checkCategoryBudgetStatus(kategori) {
+  const { data: budget } = await supabaseAdmin
+    .from('anggaran_kategori')
+    .select('*')
+    .eq('kategori', kategori)
+    .maybeSingle();
+
+  if (!budget) return null;
+
+  const startIso = getStartDateWIB(budget.periode);
+  const { data: txs } = await supabaseAdmin
+    .from('kas_tunai')
+    .select('nominal')
+    .eq('tipe', 'pengeluaran')
+    .eq('kategori', kategori)
+    .gte('created_at', startIso);
+
+  const terpakai = (txs || []).reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
+  const limit = Number(budget.nominal_limit) || 0;
+  const sisa = limit - terpakai;
+  const labelPeriode = budget.periode === 'bulanan' ? 'bulan ini' : 'hari ini';
+
+  return {
+    kategori,
+    periode: budget.periode,
+    labelPeriode,
+    limit,
+    terpakai,
+    sisa,
+  };
+}
+
+async function parseWithGeminiFallback(prompt) {
+  for (const modelName of GEMINI_MODELS) {
+    try {
+      const model = genAI.getGenerativeModel({ model: modelName });
+      const result = await model.generateContent(prompt);
+      const rawResponse = result.response.text().replace(/```json|```/g, '').trim();
+      return JSON.parse(rawResponse);
+    } catch (error) {
+      console.warn(`Model ${modelName} dilewati (${error?.status || error?.message})`);
+    }
+  }
+  return null;
+}
+
+// Parser lokal cadangan jika server AI Google sedang padat
+function parseTransactionLocally(text) {
+  const { bestMatch, nominal } = extractNominal(text);
+
+  if (!bestMatch || nominal < 100) {
+    return { error: 'invalid' };
+  }
+
+  const lower = text.toLowerCase();
+  let tipe = 'pengeluaran';
+  let kategori = 'Kebutuhan';
+
+  if (/\b(nabung|tabung|tabungan|seabank|bibit|invest|rekening|simpan)\b/i.test(lower)) {
+    tipe = 'menabung';
+    kategori = 'Uang Tabungan';
+  } else if (/\b(dapat|terima|gaji|bayaran|pemasukan|bonus|fee|cair|masuk)\b/i.test(lower)) {
+    tipe = 'pemasukan';
+    kategori = 'Uang Masuk';
+  } else if (
+    /\b(jajan|kopi|es|boba|cemilan|snack|nonton|bioskop|game|netflix|spotify|hangout|nongkrong|cafe|roti|teh|bakso|mie|seblak|gorengan)\b/i.test(
+      lower
+    )
+  ) {
+    tipe = 'pengeluaran';
+    kategori = 'Fun Money';
+  }
+
+  const cleanedDesc = text
+    .replace(bestMatch, '')
+    .replace(/[*_`[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const deskripsi = cleanedDesc
+    ? cleanedDesc.charAt(0).toUpperCase() + cleanedDesc.slice(1)
+    : kategori;
+
+  return {
+    nominal,
+    kategori,
+    tipe,
+    deskripsi,
+    isFallback: true,
+  };
+}
+
+async function sendTelegramMessage(chatId, text, parseMode = 'Markdown') {
+  const url = `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`;
+  const payload = {
+    chat_id: chatId,
+    text: text,
+  };
+
+  if (parseMode) {
+    payload.parse_mode = parseMode;
+  }
+
+  await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function POST(req) {
+  let chatId = null;
+
+  try {
+    const body = await req.json();
+
+    if (!body.message || !body.message.text) {
+      return NextResponse.json({ ok: true });
+    }
+
+    chatId = body.message.chat.id;
+    const userText = body.message.text.trim();
+    const command = userText.toLowerCase();
+
+    if (String(chatId) !== String(process.env.TELEGRAM_CHAT_ID)) {
+      await sendTelegramMessage(chatId, '⛔ Akses ditolak. Bot ini bersifat pribadi.');
+      return NextResponse.json({ ok: true });
+    }
+
+    // 1. Perintah /start
+    if (command === '/start') {
+      await sendTelegramMessage(
+        chatId,
+        '👋 Halo! Bot Kas Tunai siap.\n\n' +
+          '*Pos Kategori Otomatis:*\n' +
+          '• 🟢 *Uang Masuk* — _Dapat bayaran desain 500rb_\n' +
+          '• 🎉 *Fun Money* — _Beli es kopi susu 15rb_\n' +
+          '• 🛒 *Kebutuhan* — _Isi bensin 20rb / Belanja bulanan 150rb_\n' +
+          '• 🔵 *Uang Tabungan* — _Nabung ke SeaBank 50rb_\n\n' +
+          '*Atur Jatah / Limit Pengeluaran:*\n' +
+          '• `/limit` — Cek semua jatah & sisa anggaran\n' +
+          '• `/limit fun 15rb` — Set jatah Fun Money harian\n' +
+          '• `/limit kebutuhan 500rb bulanan` — Set jatah Kebutuhan bulanan\n' +
+          '• `/hapuslimit fun` — Hapus batas kategori\n\n' +
+          '*Perintah lainnya:*\n' +
+          '• `/saldo` — Cek rincian saldo per pos\n' +
+          '• `/hapus` — Batalkan transaksi terakhir'
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 2. Perintah /limit
+    if (command === '/limit' || command.startsWith('/limit ')) {
+      const arg = userText.slice(6).trim();
+
+      if (!arg) {
+        const { data: budgets, error: budgetErr } = await supabaseAdmin
+          .from('anggaran_kategori')
+          .select('*')
+          .order('kategori', { ascending: true });
+
+        if (budgetErr) throw new Error(`Database Error: ${budgetErr.message}`);
+
+        if (!budgets || budgets.length === 0) {
+          await sendTelegramMessage(
+            chatId,
+            'ℹ️ Belum ada jatah anggaran yang diatur.\n\n' +
+              'Contoh cara mengatur:\n' +
+              '• `/limit fun 15rb` *(jatah jajan harian)*\n' +
+              '• `/limit kebutuhan 500rb bulanan` *(jatah kebutuhan bulanan)*'
+          );
+          return NextResponse.json({ ok: true });
+        }
+
+        let lines = ['🎯 *Status Jatah Anggaranmu*\n'];
+
+        for (const b of budgets) {
+          const status = await checkCategoryBudgetStatus(b.kategori);
+          if (!status) continue;
+
+          const ikon =
+            status.sisa < 0
+              ? '🚨'
+              : status.sisa <= status.limit * 0.2
+              ? '⚠️'
+              : '🟢';
+
+          const ket
