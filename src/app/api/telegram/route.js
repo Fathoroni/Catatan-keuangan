@@ -9,7 +9,7 @@ const supabaseAdmin = createClient(
 );
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+const model = genAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
 
 // Fungsi pembantu untuk membalas pesan ke Telegram
 async function sendTelegramMessage(chatId, text) {
@@ -63,10 +63,10 @@ export async function POST(req) {
     }
 
     Aturan Logika:
-    - Jika pesan bermakna memindahkan uang tunai ke rekening bank, menabung, atau investasi, gunakan tipe "menabung" dan kategori "Tabungan & Investasi".
-    - Jika membelanjakan/mengeluarkan uang, gunakan tipe "pengeluaran".
-    - Jika menerima uang tunai/pendapatan, gunakan tipe "pemasukan" dan kategori "Pemasukan".
-    - Jika pesan tidak mengandung transaksi keuangan sama sekali, kembalikan: {"error": "invalid"}
+- Jika pesan bermakna memindahkan uang tunai ke rekening bank, menabung, atau investasi, gunakan tipe "menabung" dan kategori "Tabungan & Investasi".
+- Jika membelanjakan/mengeluarkan uang, gunakan tipe "pengeluaran".
+- Jika menerima uang tunai/pendapatan, gunakan tipe "pemasukan" dan kategori "Pemasukan".
+- Jika pesan tidak mengandung transaksi keuangan sama sekali, kembalikan: {"error": "invalid"}
 
     Pesan pengguna: "${userText}"
     `;
