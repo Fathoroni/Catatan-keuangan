@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { createClient } from '@supabase/supabase-js';
 
-// Menggunakan Service Role Key agar server bot bisa menulis ke database
+// Menggunakan Service Role Key agar server bot bisa membaca & menulis ke database
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -10,6 +10,43 @@ const supabaseAdmin = createClient(
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const model = genAI.getGenerativeModel({ model: 'gemini-3.8-flash' });
+
+// Fungsi pembantu jeda waktu (delay)
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Fungsi format angka ke Rupiah
+function formatRupiah(nominal) {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0,
+  }).format(Number(nominal) || 0);
+}
+
+// Fungsi pemanggil Gemini dengan fitur Auto-Retry saat server padat (503 / 429)
+async function generateWithRetry(prompt, maxRetries = 3, baseDelay = 1500) {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await model.generateContent(prompt);
+    } catch (error) {
+      const msg = error?.message || String(error);
+      const isOverloaded =
+        msg.includes('503') ||
+        msg.includes('429') ||
+        msg.toLowerCase().includes('high demand') ||
+        msg.toLowerCase().includes('overloaded');
+
+      if (!isOverloaded || attempt === maxRetries) {
+        throw error;
+      }
+
+      console.warn(
+        `Gemini padat (percobaan ${attempt}/${maxRetries}), mengulang dalam ${baseDelay * attempt}ms...`
+      );
+      await sleep(baseDelay * attempt);
+    }
+  }
+}
 
 // Fungsi pembantu untuk membalas pesan ke Telegram
 async function sendTelegramMessage(chatId, text, parseMode = 'Markdown') {
@@ -42,7 +79,8 @@ export async function POST(req) {
     }
 
     chatId = body.message.chat.id;
-    const userText = body.message.text;
+    const userText = body.message.text.trim();
+    const command = userText.toLowerCase();
 
     // Keamanan: Tolak pesan jika bukan dari Chat ID milikmu
     if (String(chatId) !== String(process.env.TELEGRAM_CHAT_ID)) {
@@ -50,14 +88,96 @@ export async function POST(req) {
       return NextResponse.json({ ok: true });
     }
 
-    if (userText === '/start') {
+    // 1. Perintah /start
+    if (command === '/start') {
       await sendTelegramMessage(
         chatId,
-        '👋 Halo! Bot Kas Tunai siap.\n\nKirim catatan keuanganmu kapan saja, contoh:\n• _Beli es kopi susu 18rb_\n• _Nabung ke SeaBank 50rb_\n• _Dapat bayaran desain 500rb_'
+        '👋 Halo! Bot Kas Tunai siap.\n\n' +
+          '*Cara catat transaksi:*\n' +
+          '• _Beli es kopi susu 18rb_\n' +
+          '• _Nabung ke SeaBank 50rb_\n' +
+          '• _Dapat bayaran desain 500rb_\n\n' +
+          '*Perintah cepat:*\n' +
+          '• `/saldo` — Cek sisa kas tunai & tabungan\n' +
+          '• `/hapus` — Batalkan transaksi terakhir'
       );
       return NextResponse.json({ ok: true });
     }
 
+    // 2. Perintah /saldo
+    if (command === '/saldo') {
+      const { data, error: fetchError } = await supabaseAdmin
+        .from('kas_tunai')
+        .select('nominal, tipe');
+
+      if (fetchError) {
+        throw new Error(`Database Error: ${fetchError.message}`);
+      }
+
+      let totalPemasukan = 0;
+      let totalPengeluaran = 0;
+      let totalTabungan = 0;
+
+      for (const item of data || []) {
+        const nilai = Number(item.nominal) || 0;
+        if (item.tipe === 'pemasukan') totalPemasukan += nilai;
+        else if (item.tipe === 'pengeluaran') totalPengeluaran += nilai;
+        else if (item.tipe === 'menabung') totalTabungan += nilai;
+      }
+
+      const sisaKasTunai = totalPemasukan - totalPengeluaran - totalTabungan;
+
+      await sendTelegramMessage(
+        chatId,
+        `📊 *Ringkasan Saldo Kas Tunai*\n\n` +
+          `💵 *Sisa Kas Tunai:* ${formatRupiah(sisaKasTunai)}\n` +
+          `🏦 *Total Tabungan:* ${formatRupiah(totalTabungan)}\n` +
+          `───────────────\n` +
+          `🟢 Total Pemasukan: ${formatRupiah(totalPemasukan)}\n` +
+          `🔴 Total Pengeluaran: ${formatRupiah(totalPengeluaran)}`
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 3. Perintah /hapus (Membatalkan transaksi paling terakhir)
+    if (command === '/hapus') {
+      const { data: latestData, error: findError } = await supabaseAdmin
+        .from('kas_tunai')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (findError) {
+        throw new Error(`Database Error: ${findError.message}`);
+      }
+
+      if (!latestData || latestData.length === 0) {
+        await sendTelegramMessage(chatId, 'ℹ️ Belum ada data transaksi yang bisa dihapus.');
+        return NextResponse.json({ ok: true });
+      }
+
+      const lastTx = latestData[0];
+
+      const { error: deleteError } = await supabaseAdmin
+        .from('kas_tunai')
+        .delete()
+        .eq('id', lastTx.id);
+
+      if (deleteError) {
+        throw new Error(`Gagal menghapus data: ${deleteError.message}`);
+      }
+
+      await sendTelegramMessage(
+        chatId,
+        `🗑️ *Transaksi Terakhir Dihapus!*\n\n` +
+          `*Nominal:* ${formatRupiah(lastTx.nominal)}\n` +
+          `*Keterangan:* ${lastTx.deskripsi}\n` +
+          `*Kategori:* ${lastTx.kategori} (${lastTx.tipe})`
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 4. Pencatatan Transaksi Otomatis via Gemini AI
     const prompt = `
     Kamu adalah sistem backend pencatat keuangan kas tunai fisik. Ekstrak pesan pengguna menjadi JSON murni tanpa markdown.
     
@@ -78,7 +198,7 @@ export async function POST(req) {
     Pesan pengguna: "${userText}"
     `;
 
-    const result = await model.generateContent(prompt);
+    const result = await generateWithRetry(prompt);
     const rawResponse = result.response.text().replace(/```json|```/g, '').trim();
     const parsed = JSON.parse(rawResponse);
 
@@ -104,12 +224,6 @@ export async function POST(req) {
       throw new Error(`Database Error: ${dbError.message}`);
     }
 
-    const formatRp = new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      minimumFractionDigits: 0,
-    }).format(parsed.nominal);
-
     const badge =
       parsed.tipe === 'pemasukan'
         ? '🟢 PEMASUKAN'
@@ -119,7 +233,7 @@ export async function POST(req) {
 
     await sendTelegramMessage(
       chatId,
-      `✅ *Tercatat di Kas Tunai!*\n\n${badge}\n*Nominal:* ${formatRp}\n*Keterangan:* ${parsed.deskripsi}\n*Kategori:* ${parsed.kategori}`
+      `✅ *Tercatat di Kas Tunai!*\n\n${badge}\n*Nominal:* ${formatRupiah(parsed.nominal)}\n*Keterangan:* ${parsed.deskripsi}\n*Kategori:* ${parsed.kategori}`
     );
 
     return NextResponse.json({ ok: true });
@@ -128,12 +242,14 @@ export async function POST(req) {
 
     if (chatId) {
       const errorDetail = error?.message || String(error);
-      // Dikirim tanpa format Markdown agar karakter khusus pada pesan error tidak gagal terkirim
-      await sendTelegramMessage(
-        chatId,
-        `⚠️ Terjadi Error pada Server:\n\n${errorDetail}`,
-        null
-      );
+      const isBusy =
+        errorDetail.includes('503') || errorDetail.toLowerCase().includes('high demand');
+
+      const userMessage = isBusy
+        ? '⏳ Server AI Google sedang sangat padat setelah 3x percobaan otomatis. Silakan kirim ulang pesanmu beberapa saat lagi.'
+        : `⚠️ Terjadi Error pada Server:\n\n${errorDetail}`;
+
+      await sendTelegramMessage(chatId, userMessage, null);
     }
 
     return NextResponse.json({ ok: true });
