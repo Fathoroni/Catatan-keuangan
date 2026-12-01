@@ -1,55 +1,105 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
-import { supabase } from '@/lib/supabase';
-import {
-  Wallet,
-  PiggyBank,
-  ArrowUpRight,
-  ArrowDownRight,
-  Trash2,
-  LogOut,
-  Lock,
-} from 'lucide-react';
+import { createClient } from '@supabase/supabase-js';
 
-export default function DashboardPage() {
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL,
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+);
+
+const POS_OPTIONS = [
+  {
+    kategori: 'Fun Money',
+    tipe: 'pengeluaran',
+    label: '🎉 Fun Money (Jajan)',
+    badgeClass: 'bg-amber-100 text-amber-800 border-amber-200',
+  },
+  {
+    kategori: 'Kebutuhan',
+    tipe: 'pengeluaran',
+    label: '🛒 Kebutuhan',
+    badgeClass: 'bg-rose-100 text-rose-800 border-rose-200',
+  },
+  {
+    kategori: 'Uang Masuk',
+    tipe: 'pemasukan',
+    label: '🟢 Uang Masuk',
+    badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+  },
+  {
+    kategori: 'Uang Tabungan',
+    tipe: 'menabung',
+    label: '🔵 Uang Tabungan',
+    badgeClass: 'bg-sky-100 text-sky-800 border-sky-200',
+  },
+];
+
+function formatRupiah(nominal) {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0,
+  }).format(Number(nominal) || 0);
+}
+
+function getStartDateWIB(periode) {
+  const now = new Date();
+  const wibOffsetMs = 7 * 60 * 60 * 1000;
+  const wibNow = new Date(now.getTime() + wibOffsetMs);
+
+  if (periode === 'bulanan') {
+    wibNow.setUTCDate(1);
+  }
+  wibNow.setUTCHours(0, 0, 0, 0);
+
+  return new Date(wibNow.getTime() - wibOffsetMs).toISOString();
+}
+
+function formatTanggalWIB(isoString) {
+  if (!isoString) return '-';
+  return new Date(isoString).toLocaleString('id-ID', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export default function DashboardKasTunai() {
   const [session, setSession] = useState(null);
-  const [loadingAuth, setLoadingAuth] = useState(true);
+  const [authLoading, setAuthLoading] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
+  // Data transaksi & anggaran
   const [transactions, setTransactions] = useState([]);
+  const [budgets, setBudgets] = useState([]);
   const [loadingData, setLoadingData] = useState(false);
 
-  // Format Rupiah
-  const formatRupiah = (angka) => {
-    return new Intl.NumberFormat('id-ID', {
-      style: 'currency',
-      currency: 'IDR',
-      minimumFractionDigits: 0,
-    }).format(angka);
-  };
+  // State form transaksi baru
+  const [selectedKategori, setSelectedKategori] = useState('Fun Money');
+  const [nominalInput, setNominalInput] = useState('');
+  const [deskripsiInput, setDeskripsiInput] = useState('');
+  const [submittingTx, setSubmittingTx] = useState(false);
 
-  // Ambil data transaksi dari Supabase
-  const fetchTransactions = useCallback(async () => {
-    setLoadingData(true);
-    const { data, error } = await supabase
-      .from('kas_tunai')
-      .select('*')
-      .order('created_at', { ascending: false });
+  // State form atur jatah (Fun Money / Kebutuhan)
+  const [budgetKategori, setBudgetKategori] = useState('Fun Money');
+  const [budgetNominal, setBudgetNominal] = useState('');
+  const [budgetPeriode, setBudgetPeriode] = useState('harian');
+  const [savingBudget, setSavingBudget] = useState(false);
+  const [budgetNotif, setBudgetNotif] = useState('');
 
-    if (!error && data) {
-      setTransactions(data);
-    }
-    setLoadingData(false);
-  }, []);
+  // Filter riwayat transaksi
+  const [filterPos, setFilterPos] = useState('Semua');
 
-  // Cek sesi login saat halaman dibuka
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
-      setLoadingAuth(false);
+      setAuthLoading(false);
     });
 
     const {
@@ -61,95 +111,229 @@ export default function DashboardPage() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // Aktifkan Realtime listener jika sudah login
+  const fetchAllData = useCallback(async () => {
+    if (!session) return;
+    setLoadingData(true);
+
+    const [txRes, budgetRes] = await Promise.all([
+      supabase
+        .from('kas_tunai')
+        .select('*')
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('anggaran_kategori')
+        .select('*')
+        .order('kategori', { ascending: true }),
+    ]);
+
+    if (!txRes.error && txRes.data) {
+      setTransactions(txRes.data);
+    }
+    if (!budgetRes.error && budgetRes.data) {
+      setBudgets(budgetRes.data);
+    }
+
+    setLoadingData(false);
+  }, [session]);
+
   useEffect(() => {
     if (!session) return;
-
-    fetchTransactions();
+    fetchAllData();
 
     const channel = supabase
-      .channel('kas_tunai_changes')
+      .channel('kas-tunai-realtime')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'kas_tunai' },
-        () => {
-          fetchTransactions();
-        }
+        () => fetchAllData()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'anggaran_kategori' },
+        () => fetchAllData()
       )
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [session, fetchTransactions]);
+  }, [session, fetchAllData]);
 
-  // Fungsi Login
-  const handleLogin = async (e) => {
+  async function handleLogin(e) {
     e.preventDefault();
     setAuthError('');
-    const { error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
-    if (error) setAuthError('Email atau password salah.');
-  };
-
-  // Fungsi Hapus Transaksi
-  const handleDelete = async (id) => {
-    const konfirmasi = window.confirm('Yakin ingin menghapus transaksi ini?');
-    if (!konfirmasi) return;
-
-    await supabase.from('kas_tunai').delete().eq('id', id);
-    fetchTransactions();
-  };
-
-  // Kalkulasi Sisa Tunai & Total Tabungan
-  let totalKas = 0;
-  let totalTabungan = 0;
-
-  transactions.forEach((item) => {
-    if (item.tipe === 'pemasukan') {
-      totalKas += item.nominal;
-    } else if (item.tipe === 'pengeluaran') {
-      totalKas -= item.nominal;
-    } else if (item.tipe === 'menabung') {
-      totalKas -= item.nominal; // Uang fisik berkurang dari dompet
-      totalTabungan += item.nominal; // Saldo tabungan bertambah
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) {
+      setAuthError('Email atau password salah.');
     }
+  }
+
+  async function handleLogout() {
+    await supabase.auth.signOut();
+  }
+
+  async function handleAddTransaction(e) {
+    e.preventDefault();
+    const nominal = parseInt(nominalInput.replace(/\D/g, ''), 10);
+    if (!nominal || nominal <= 0 || !deskripsiInput.trim()) return;
+
+    const posObj =
+      POS_OPTIONS.find((item) => item.kategori === selectedKategori) || POS_OPTIONS[0];
+
+    setSubmittingTx(true);
+    const { error } = await supabase.from('kas_tunai').insert([
+      {
+        nominal,
+        kategori: posObj.kategori,
+        tipe: posObj.tipe,
+        deskripsi: deskripsiInput.trim(),
+      },
+    ]);
+
+    if (!error) {
+      setNominalInput('');
+      setDeskripsiInput('');
+      await fetchAllData();
+    }
+    setSubmittingTx(false);
+  }
+
+  async function handleDeleteTransaction(id) {
+    const { error } = await supabase.from('kas_tunai').delete().eq('id', id);
+    if (!error) {
+      await fetchAllData();
+    }
+  }
+
+  async function handleSaveBudget(e) {
+    e.preventDefault();
+    const nominal = parseInt(budgetNominal.replace(/\D/g, ''), 10);
+    if (!nominal || nominal < 100) return;
+
+    setSavingBudget(true);
+    setBudgetNotif('');
+
+    const { error } = await supabase.from('anggaran_kategori').upsert(
+      {
+        kategori: budgetKategori,
+        nominal_limit: nominal,
+        periode: budgetPeriode,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'kategori' }
+    );
+
+    if (!error) {
+      setBudgetNominal('');
+      setBudgetNotif(`Jatah ${budgetKategori} berhasil diperbarui!`);
+      await fetchAllData();
+      setTimeout(() => setBudgetNotif(''), 3000);
+    }
+    setSavingBudget(false);
+  }
+
+  async function handleDeleteBudget(kategori) {
+    const { error } = await supabase
+      .from('anggaran_kategori')
+      .delete()
+      .eq('kategori', kategori);
+
+    if (!error) {
+      setBudgetNotif(`Batas ${kategori} dihapus.`);
+      await fetchAllData();
+      setTimeout(() => setBudgetNotif(''), 3000);
+    }
+  }
+
+  function handlePrefillBudget(kategori, existingBudget) {
+    setBudgetKategori(kategori);
+    if (existingBudget) {
+      setBudgetNominal(String(existingBudget.nominal_limit));
+      setBudgetPeriode(existingBudget.periode);
+    } else {
+      setBudgetNominal('');
+      setBudgetPeriode(kategori === 'Fun Money' ? 'harian' : 'bulanan');
+    }
+  }
+
+  let totalUangMasuk = 0;
+  let totalPengeluaran = 0;
+  let totalUangTabungan = 0;
+
+  for (const tx of transactions) {
+    const val = Number(tx.nominal) || 0;
+    if (tx.tipe === 'pemasukan') totalUangMasuk += val;
+    else if (tx.tipe === 'pengeluaran') totalPengeluaran += val;
+    else if (tx.tipe === 'menabung') totalUangTabungan += val;
+  }
+
+  const sisaKasTunai = totalUangMasuk - totalPengeluaran - totalUangTabungan;
+
+  const targetCategories = ['Fun Money', 'Kebutuhan'];
+  const budgetCards = targetCategories.map((kat) => {
+    const found = budgets.find((b) => b.kategori === kat);
+    const limit = found ? Number(found.nominal_limit) : 0;
+    const periode = found ? found.periode : kat === 'Fun Money' ? 'harian' : 'bulanan';
+    const startIso = getStartDateWIB(periode);
+
+    const terpakai = transactions
+      .filter(
+        (tx) =>
+          tx.tipe === 'pengeluaran' &&
+          tx.kategori === kat &&
+          tx.created_at >= startIso
+      )
+      .reduce((sum, tx) => sum + (Number(tx.nominal) || 0), 0);
+
+    const sisa = limit - terpakai;
+    const persentase = limit > 0 ? Math.min(Math.round((terpakai / limit) * 100), 100) : 0;
+    const isOver = limit > 0 && terpakai > limit;
+    const isWarning = limit > 0 && !isOver && terpakai >= limit * 0.8;
+
+    return {
+      kategori: kat,
+      found,
+      limit,
+      periode,
+      terpakai,
+      sisa,
+      persentase,
+      isOver,
+      isWarning,
+    };
   });
 
-  if (loadingAuth) {
+  const filteredTransactions =
+    filterPos === 'Semua'
+      ? transactions
+      : transactions.filter((tx) => tx.kategori === filterPos);
+
+  if (authLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600">
-        Memuat sistem...
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm">
+        Memuat aplikasi...
       </div>
     );
   }
 
-  // TAMPILAN LOGIN JIKA BELUM MASUK
   if (!session) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-100 p-4">
-        <div className="w-full max-w-md bg-white rounded-2xl shadow-sm border border-slate-200 p-8">
-          <div className="flex items-center justify-center w-12 h-12 rounded-xl bg-emerald-100 text-emerald-600 mb-4 mx-auto">
-            <Lock className="w-6 h-6" />
-          </div>
-          <h1 className="text-2xl font-bold text-center text-slate-800 mb-1">
-            Kas Tunai Pribadi
-          </h1>
-          <p className="text-sm text-center text-slate-500 mb-6">
-            Masuk untuk memantau arus kas dan tabunganmu
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 px-4">
+        <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+          <h1 className="text-xl font-bold text-slate-900">Kas Tunai</h1>
+          <p className="text-sm text-slate-500 mt-1 mb-6">
+            Masuk untuk mengelola catatan dan jatah anggaran.
           </p>
 
           {authError && (
-            <div className="mb-4 p-3 rounded-lg bg-red-50 text-red-600 text-sm text-center">
+            <div className="mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
               {authError}
             </div>
           )}
 
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
                 Email
               </label>
               <input
@@ -157,12 +341,12 @@ export default function DashboardPage() {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-slate-800"
-                placeholder="email@kamu.com"
+                placeholder="nama@email.com"
+                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
                 Password
               </label>
               <input
@@ -170,15 +354,15 @@ export default function DashboardPage() {
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-slate-800"
                 placeholder="••••••••"
+                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition"
+              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-xl transition"
             >
-              Masuk ke Dashboard
+              Masuk
             </button>
           </form>
         </div>
@@ -186,148 +370,397 @@ export default function DashboardPage() {
     );
   }
 
-  // TAMPILAN UTAMA DASHBOARD
   return (
-    <div className="min-h-screen bg-slate-50 pb-12">
-      {/* Header */}
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
-        <div className="max-w-3xl mx-auto px-4 py-4 flex items-center justify-between">
-          <div>
-            <h1 className="text-lg font-bold text-slate-800">Dashboard Kas Tunai</h1>
-            <p className="text-xs text-slate-500">Terhubung Real-Time dengan Telegram Bot</p>
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-sm">
+              Rp
+            </div>
+            <div>
+              <h1 className="text-base font-bold leading-tight">Kas Tunai</h1>
+              <p className="text-[11px] text-slate-500">Terhubung Bot Telegram</p>
+            </div>
           </div>
+
           <button
-            onClick={() => supabase.auth.signOut()}
-            className="flex items-center gap-1.5 text-sm text-slate-600 hover:text-red-600 px-3 py-1.5 rounded-lg hover:bg-slate-100 transition"
+            onClick={handleLogout}
+            className="text-xs font-medium text-slate-600 hover:text-slate-900 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition"
           >
-            <LogOut className="w-4 h-4" />
-            <span>Keluar</span>
+            Keluar
           </button>
         </div>
       </header>
 
-      <main className="max-w-3xl mx-auto px-4 pt-6 space-y-6">
-        {/* Kartu Ringkasan */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {/* Kartu Sisa Tunai */}
-          <div className="bg-gradient-to-br from-emerald-600 to-emerald-700 rounded-2xl p-6 text-white shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-emerald-100 text-sm font-medium">Sisa Kas Tunai</span>
-              <div className="p-2 bg-white/15 rounded-lg">
-                <Wallet className="w-5 h-5" />
-              </div>
-            </div>
-            <div className="text-3xl font-bold tracking-tight">
-              {formatRupiah(totalKas)}
-            </div>
-            <p className="text-xs text-emerald-100 mt-2">Uang fisik tersedia di dompet</p>
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
+        {/* Ringkasan Saldo 4 Kartu */}
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 shadow-sm">
+            <p className="text-xs text-slate-300">Sisa Kas Tunai</p>
+            <p className="text-lg sm:text-xl font-bold mt-1 tracking-tight">
+              {formatRupiah(sisaKasTunai)}
+            </p>
+            <p className="text-[11px] text-slate-400 mt-2">Uang fisik tersedia</p>
           </div>
 
-          {/* Kartu Total Tabungan */}
-          <div className="bg-gradient-to-br from-blue-600 to-blue-700 rounded-2xl p-6 text-white shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-blue-100 text-sm font-medium">Total Tabungan</span>
-              <div className="p-2 bg-white/15 rounded-lg">
-                <PiggyBank className="w-5 h-5" />
-              </div>
-            </div>
-            <div className="text-3xl font-bold tracking-tight">
-              {formatRupiah(totalTabungan)}
-            </div>
-            <p className="text-xs text-blue-100 mt-2">Aset tersimpan di rekening bank</p>
-          </div>
-        </div>
-
-        {/* Daftar Riwayat Transaksi */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
-            <h2 className="font-semibold text-slate-800">Riwayat Transaksi</h2>
-            <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">
-              {transactions.length} catatan
-            </span>
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-slate-500">Uang Tabungan</p>
+            <p className="text-lg sm:text-xl font-bold text-sky-700 mt-1 tracking-tight">
+              {formatRupiah(totalUangTabungan)}
+            </p>
+            <p className="text-[11px] text-slate-400 mt-2">Tersimpan di rekening</p>
           </div>
 
-          {loadingData && transactions.length === 0 ? (
-            <div className="p-8 text-center text-slate-500 text-sm">Memuat data...</div>
-          ) : transactions.length === 0 ? (
-            <div className="p-10 text-center text-slate-500 text-sm">
-              Belum ada transaksi. Coba kirim pesan ke bot Telegram kamu!
-            </div>
-          ) : (
-            <ul className="divide-y divide-slate-100">
-              {transactions.map((trx) => {
-                const isMasuk = trx.tipe === 'pemasukan';
-                const isTabung = trx.tipe === 'menabung';
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-slate-500">Total Uang Masuk</p>
+            <p className="text-lg sm:text-xl font-bold text-emerald-700 mt-1 tracking-tight">
+              {formatRupiah(totalUangMasuk)}
+            </p>
+            <p className="text-[11px] text-slate-400 mt-2">Akumulasi pemasukan</p>
+          </div>
 
-                return (
-                  <li
-                    key={trx.id}
-                    className="px-6 py-4 flex items-center justify-between hover:bg-slate-50 transition"
-                  >
-                    <div className="flex items-center gap-3.5">
-                      <div
-                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                          isMasuk
-                            ? 'bg-emerald-100 text-emerald-600'
-                            : isTabung
-                            ? 'bg-blue-100 text-blue-600'
-                            : 'bg-red-100 text-red-600'
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 sm:p-5">
+            <p className="text-xs text-slate-500">Total Pengeluaran</p>
+            <p className="text-lg sm:text-xl font-bold text-rose-700 mt-1 tracking-tight">
+              {formatRupiah(totalPengeluaran)}
+            </p>
+            <p className="text-[11px] text-slate-400 mt-2">Fun Money & Kebutuhan</p>
+          </div>
+        </section>
+
+        {/* Monitoring & Pengaturan Jatah Anggaran */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Jatah & Batas Pengeluaran
+              </h2>
+              <p className="text-xs text-slate-500">
+                Pantau sisa jatah Fun Money (jajan) dan Kebutuhan secara otomatis.
+              </p>
+            </div>
+            {budgetNotif && (
+              <span className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                {budgetNotif}
+              </span>
+            )}
+          </div>
+
+          {/* Progress Bars */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+            {budgetCards.map((card) => {
+              const barColor = card.isOver
+                ? 'bg-rose-600'
+                : card.isWarning
+                ? 'bg-amber-500'
+                : 'bg-emerald-600';
+
+              return (
+                <div
+                  key={card.kategori}
+                  className="border border-slate-200 rounded-xl p-4 bg-slate-50/60"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-slate-900">
+                          {card.kategori === 'Fun Money'
+                            ? '🎉 Fun Money (Jajan)'
+                            : '🛒 Kebutuhan'}
+                        </span>
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600 capitalize">
+                          {card.periode}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-1">
+                        {card.limit > 0
+                          ? `Terpakai ${formatRupiah(card.terpakai)} dari ${formatRupiah(card.limit)}`
+                          : 'Belum ada jatah yang diatur'}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handlePrefillBudget(card.kategori, card.found)}
+                        className="text-xs font-medium text-slate-700 hover:text-slate-900 underline"
+                      >
+                        Atur
+                      </button>
+                      {card.limit > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteBudget(card.kategori)}
+                          className="text-xs text-rose-500 hover:text-rose-700"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden mt-3">
+                    <div
+                      className={`h-full transition-all duration-300 ${barColor}`}
+                      style={{ width: `${card.persentase}%` }}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs mt-2">
+                    <span className="text-slate-500">
+                      {card.limit > 0 ? `${card.persentase}% terpakai` : '-'}
+                    </span>
+                    {card.limit > 0 && (
+                      <span
+                        className={`font-semibold ${
+                          card.isOver
+                            ? 'text-rose-600'
+                            : card.isWarning
+                            ? 'text-amber-700'
+                            : 'text-emerald-700'
                         }`}
                       >
-                        {isMasuk ? (
-                          <ArrowUpRight className="w-5 h-5" />
-                        ) : isTabung ? (
-                          <PiggyBank className="w-5 h-5" />
-                        ) : (
-                          <ArrowDownRight className="w-5 h-5" />
-                        )}
-                      </div>
-                      <div>
-                        <p className="font-semibold text-slate-800 text-sm sm:text-base">
-                          {trx.deskripsi}
-                        </p>
-                        <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5">
-                          <span>{trx.kategori}</span>
-                          <span>•</span>
-                          <span>
-                            {new Date(trx.created_at).toLocaleDateString('id-ID', {
-                              day: 'numeric',
-                              month: 'short',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
+                        {card.isOver
+                          ? `Over ${formatRupiah(Math.abs(card.sisa))}`
+                          : `Sisa ${formatRupiah(card.sisa)}`}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Form Input Jatah Baru */}
+          <form
+            onSubmit={handleSaveBudget}
+            className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+          >
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Pilih Pos
+              </label>
+              <select
+                value={budgetKategori}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setBudgetKategori(val);
+                  setBudgetPeriode(val === 'Fun Money' ? 'harian' : 'bulanan');
+                }}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+              >
+                <option value="Fun Money">Fun Money (Jajan)</option>
+                <option value="Kebutuhan">Kebutuhan</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Nominal Jatah (Rp)
+              </label>
+              <input
+                type="number"
+                min="100"
+                required
+                value={budgetNominal}
+                onChange={(e) => setBudgetNominal(e.target.value)}
+                placeholder="Contoh: 15000"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Siklus Reset
+              </label>
+              <select
+                value={budgetPeriode}
+                onChange={(e) => setBudgetPeriode(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+              >
+                <option value="harian">Harian (Reset tiap 00.00)</option>
+                <option value="bulanan">Bulanan (Reset tiap tgl 1)</option>
+              </select>
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingBudget}
+              className="w-full py-2 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-xl transition"
+            >
+              {savingBudget ? 'Menyimpan...' : 'Simpan Jatah'}
+            </button>
+          </form>
+        </section>
+
+        {/* Grid Bawah: Form Catat Transaksi + Riwayat */}
+        <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 h-fit">
+            <h2 className="text-base font-bold text-slate-900 mb-1">
+              Catat Transaksi
+            </h2>
+            <p className="text-xs text-slate-500 mb-4">
+              Input manual selain lewat bot Telegram.
+            </p>
+
+            <form onSubmit={handleAddTransaction} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Pos Kategori
+                </label>
+                <select
+                  value={selectedKategori}
+                  onChange={(e) => setSelectedKategori(e.target.value)}
+                  className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                >
+                  {POS_OPTIONS.map((opt) => (
+                    <option key={opt.kategori} value={opt.kategori}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Nominal (Rp)
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  required
+                  value={nominalInput}
+                  onChange={(e) => setNominalInput(e.target.value)}
+                  placeholder="15000"
+                  className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Keterangan
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={deskripsiInput}
+                  onChange={(e) => setDeskripsiInput(e.target.value)}
+                  placeholder="Contoh: Beli es kopi susu"
+                  className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={submittingTx}
+                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-xl transition"
+              >
+                {submittingTx ? 'Menyimpan...' : '+ Simpan Transaksi'}
+              </button>
+            </form>
+          </div>
+
+          <div className="lg:col-span-2 bg-white border border-slate-200 rounded-2xl p-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+              <h2 className="text-base font-bold text-slate-900">
+                Riwayat Transaksi
+              </h2>
+
+              <div className="flex flex-wrap gap-1.5">
+                {['Semua', 'Fun Money', 'Kebutuhan', 'Uang Masuk', 'Uang Tabungan'].map(
+                  (tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => setFilterPos(tab)}
+                      className={`text-xs px-2.5 py-1 rounded-lg border transition ${
+                        filterPos === tab
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {tab}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            {loadingData ? (
+              <p className="text-xs text-slate-500 py-8 text-center">
+                Memuat data transaksi...
+              </p>
+            ) : filteredTransactions.length === 0 ? (
+              <p className="text-xs text-slate-500 py-8 text-center">
+                Belum ada catatan transaksi pada pos ini.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {filteredTransactions.map((tx) => {
+                  const matchedPos = POS_OPTIONS.find(
+                    (p) => p.kategori === tx.kategori
+                  );
+                  const badgeStyle = matchedPos
+                    ? matchedPos.badgeClass
+                    : 'bg-slate-100 text-slate-700 border-slate-200';
+
+                  const amountColor =
+                    tx.tipe === 'pemasukan'
+                      ? 'text-emerald-700'
+                      : tx.tipe === 'menabung'
+                      ? 'text-sky-700'
+                      : 'text-slate-900';
+
+                  const prefix =
+                    tx.tipe === 'pemasukan'
+                      ? '+'
+                      : tx.tipe === 'menabung'
+                      ? '→ '
+                      : '-';
+
+                  return (
+                    <div
+                      key={tx.id}
+                      className="py-3.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`text-[11px] font-medium px-2 py-0.5 rounded-md border ${badgeStyle}`}
+                          >
+                            {tx.kategori}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            {formatTanggalWIB(tx.created_at)}
                           </span>
                         </div>
+                        <p className="text-sm font-medium text-slate-800 truncate mt-1">
+                          {tx.deskripsi}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className={`text-sm font-bold ${amountColor}`}>
+                          {prefix}
+                          {formatRupiah(tx.nominal)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteTransaction(tx.id)}
+                          title="Hapus transaksi"
+                          className="text-xs text-slate-400 hover:text-rose-600 px-1.5 py-1 rounded transition"
+                        >
+                          Hapus
+                        </button>
                       </div>
                     </div>
-
-                    <div className="flex items-center gap-3">
-                      <span
-                        className={`font-bold text-sm sm:text-base ${
-                          isMasuk
-                            ? 'text-emerald-600'
-                            : isTabung
-                            ? 'text-blue-600'
-                            : 'text-red-600'
-                        }`}
-                      >
-                        {isMasuk ? '+' : isTabung ? '' : '-'}
-                        {formatRupiah(trx.nominal)}
-                      </span>
-                      <button
-                        onClick={() => handleDelete(trx.id)}
-                        title="Hapus transaksi"
-                        className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
       </main>
     </div>
   );
