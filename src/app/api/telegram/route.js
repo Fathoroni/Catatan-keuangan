@@ -335,4 +335,170 @@ export async function POST(req) {
       if (fetchError) throw new Error(`Database Error: ${fetchError.message}`);
 
       let totalUangMasuk = 0;
-      let totalFun
+      let totalFunMoney = 0;
+      let totalKebutuhan = 0;
+      let totalPengeluaranLain = 0;
+      let totalUangTabungan = 0;
+
+      for (const item of data || []) {
+        const nilai = Number(item.nominal) || 0;
+        if (item.tipe === 'pemasukan') {
+          totalUangMasuk += nilai;
+        } else if (item.tipe === 'menabung') {
+          totalUangTabungan += nilai;
+        } else if (item.tipe === 'pengeluaran') {
+          if (item.kategori === 'Fun Money') totalFunMoney += nilai;
+          else if (item.kategori === 'Kebutuhan') totalKebutuhan += nilai;
+          else totalPengeluaranLain += nilai;
+        }
+      }
+
+      const totalSemuaPengeluaran = totalFunMoney + totalKebutuhan + totalPengeluaranLain;
+      const sisaKasTunai = totalUangMasuk - totalSemuaPengeluaran - totalUangTabungan;
+
+      await sendTelegramMessage(
+        chatId,
+        `📊 *Ringkasan Saldo per Pos*\n\n` +
+          `💵 *Sisa Kas Tunai:* ${formatRupiah(sisaKasTunai)}\n` +
+          `🏦 *Uang Tabungan:* ${formatRupiah(totalUangTabungan)}\n` +
+          `───────────────\n` +
+          `🟢 Uang Masuk: ${formatRupiah(totalUangMasuk)}\n` +
+          `🎉 Fun Money (Jajan): ${formatRupiah(totalFunMoney)}\n` +
+          `🛒 Kebutuhan: ${formatRupiah(totalKebutuhan)}` +
+          (totalPengeluaranLain > 0
+            ? `\n📦 Pengeluaran Lama: ${formatRupiah(totalPengeluaranLain)}`
+            : '')
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    if (command === '/hapus') {
+      const { data: latestData, error: findError } = await supabaseAdmin
+        .from('kas_tunai')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (findError) throw new Error(`Database Error: ${findError.message}`);
+
+      if (!latestData || latestData.length === 0) {
+        await sendTelegramMessage(chatId, 'ℹ️ Belum ada data transaksi yang bisa dihapus.');
+        return NextResponse.json({ ok: true });
+      }
+
+      const lastTx = latestData[0];
+
+      const { error: deleteError } = await supabaseAdmin
+        .from('kas_tunai')
+        .delete()
+        .eq('id', lastTx.id);
+
+      if (deleteError) throw new Error(`Gagal menghapus data: ${deleteError.message}`);
+
+      await sendTelegramMessage(
+        chatId,
+        `🗑️ *Transaksi Terakhir Dihapus!*\n\n` +
+          `*Nominal:* ${formatRupiah(lastTx.nominal)}\n` +
+          `*Keterangan:* ${lastTx.deskripsi}\n` +
+          `*Pos:* ${lastTx.kategori}`
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    const prompt = `
+    Kamu adalah sistem backend pencatat keuangan kas tunai fisik. Ekstrak pesan pengguna menjadi JSON murni tanpa markdown.
+    
+    Format JSON wajib:
+    {
+      "nominal": angka integer (contoh: 15000),
+      "kategori": "Uang Masuk" | "Fun Money" | "Kebutuhan" | "Uang Tabungan",
+      "tipe": "pemasukan" | "pengeluaran" | "menabung",
+      "deskripsi": "deskripsi singkat dan rapi"
+    }
+
+    Aturan Logika Pemilihan Pos:
+    - "Uang Masuk" (tipe: "pemasukan"): Semua uang masuk, gaji, bayaran desain, bonus, atau pendapatan.
+    - "Fun Money" (tipe: "pengeluaran"): Uang jajan, kopi, camilan, minuman kekinian, nongkrong, game, atau hiburan.
+    - "Kebutuhan" (tipe: "pengeluaran"): Belanja bulanan, bahan pokok, bensin, parkir, makan utama harian, pulsa, kuota, obat, atau keperluan rumah tangga.
+    - "Uang Tabungan" (tipe: "menabung"): Memindahkan uang ke tabungan, rekening bank, atau investasi.
+    - Jika pesan tidak mengandung transaksi keuangan sama sekali, kembalikan: {"error": "invalid"}
+
+    Pesan pengguna: "${userText}"
+    `;
+
+    let parsed = await parseWithGeminiFallback(prompt);
+    if (!parsed) {
+      parsed = parseTransactionLocally(userText);
+    }
+
+    if (parsed.error) {
+      await sendTelegramMessage(
+        chatId,
+        '⚠️ Pesan tidak dikenali sebagai transaksi. Sertakan keterangan dan nominal uangnya (contoh: _Beli kopi 15rb_).'
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    const cleanDeskripsi = String(parsed.deskripsi || '').replace(/[*_`[\]]/g, '').trim();
+
+    const { error: dbError } = await supabaseAdmin.from('kas_tunai').insert([
+      {
+        nominal: parsed.nominal,
+        kategori: parsed.kategori,
+        tipe: parsed.tipe,
+        deskripsi: cleanDeskripsi,
+      },
+    ]);
+
+    if (dbError) {
+      throw new Error(`Database Error: ${dbError.message}`);
+    }
+
+    const badge =
+      parsed.kategori === 'Uang Masuk'
+        ? '🟢 UANG MASUK'
+        : parsed.kategori === 'Uang Tabungan'
+        ? '🔵 UANG TABUNGAN'
+        : parsed.kategori === 'Fun Money'
+        ? '🎉 FUN MONEY (JAJAN)'
+        : '🛒 KEBUTUHAN';
+
+    let budgetAlert = '';
+    if (parsed.tipe === 'pengeluaran') {
+      const status = await checkCategoryBudgetStatus(parsed.kategori);
+      if (status) {
+        if (status.sisa < 0) {
+          budgetAlert =
+            `\n\n🚨 *PERINGATAN OVER LIMIT!*\n` +
+            `Jatah *${status.kategori}* ${status.labelPeriode} (${formatRupiah(status.limit)}) sudah terlewati sebesar *${formatRupiah(Math.abs(status.sisa))}*!`;
+        } else if (status.sisa <= status.limit * 0.2) {
+          budgetAlert =
+            `\n\n⚠️ *Jatah Hampir Habis!*\n` +
+            `Sisa jatah *${status.kategori}* ${status.labelPeriode} tinggal *${formatRupiah(status.sisa)}* dari ${formatRupiah(status.limit)}.`;
+        } else {
+          budgetAlert =
+            `\n\n🛡️ *Jatah ${status.kategori} (${status.periode}):*\n` +
+            `Terpakai ${formatRupiah(status.terpakai)} / ${formatRupiah(status.limit)} (Sisa *${formatRupiah(status.sisa)}*)`;
+        }
+      }
+    }
+
+    const modeNote = parsed.isFallback ? '\n_⚡ Dicatat via mode cepat_' : '';
+
+    await sendTelegramMessage(
+      chatId,
+      `✅ *Tercatat di Kas Tunai!*\n\n${badge}\n*Nominal:* ${formatRupiah(parsed.nominal)}\n*Keterangan:* ${cleanDeskripsi}${budgetAlert}${modeNote}`
+    );
+
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    console.error('Webhook Error:', error);
+
+    if (chatId) {
+      const errorDetail = error?.message || String(error);
+      await sendTelegramMessage(chatId, `⚠️ Terjadi Error pada Server:\n\n${errorDetail}`, null);
+    }
+
+    return NextResponse.json({ ok: true });
+  }
+}
