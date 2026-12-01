@@ -9,7 +9,6 @@ const supabaseAdmin = createClient(
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
-// Daftar model berurutan dari utama ke cadangan yang lebih ringan
 const GEMINI_MODELS = [
   'gemini-3.8-flash',
   'gemini-3.8-flash-lite',
@@ -25,30 +24,32 @@ function formatRupiah(nominal) {
   }).format(Number(nominal) || 0);
 }
 
-// 1. Pemanggil Gemini dengan perpindahan otomatis antar-model
-async function parseWithGeminiFallback(prompt) {
-  for (const modelName of GEMINI_MODELS) {
-    try {
-      const model = genAI.getGenerativeModel({ model: modelName });
-      const result = await model.generateContent(prompt);
-      const rawResponse = result.response.text().replace(/```json|```/g, '').trim();
-      return JSON.parse(rawResponse);
-    } catch (error) {
-      console.warn(`Model ${modelName} dilewati (${error?.status || error?.message})`);
-    }
+// Menghitung awal hari atau awal bulan berdasarkan zona waktu WIB (UTC+7)
+function getStartDateWIB(periode) {
+  const now = new Date();
+  const wibOffsetMs = 7 * 60 * 60 * 1000;
+  const wibNow = new Date(now.getTime() + wibOffsetMs);
+
+  if (periode === 'bulanan') {
+    wibNow.setUTCDate(1);
   }
-  return null; // Kembalikan null jika semua model AI sedang padat
+  wibNow.setUTCHours(0, 0, 0, 0);
+
+  return new Date(wibNow.getTime() - wibOffsetMs).toISOString();
 }
 
-// 2. Parser lokal otomatis (cadangan 0-detik jika semua server AI padat)
-function parseTransactionLocally(text) {
+// Pemetaan kata kunci perintah /limit ke kategori baku
+function mapKeywordToCategory(keyword) {
+  const k = keyword.toLowerCase();
+  if (/(fun|jajan|kopi|hiburan|main)/.test(k)) return 'Fun Money';
+  if (/(kebutuhan|belanja|bulanan|bensin|pokok|wajib|lain)/.test(k)) return 'Kebutuhan';
+  return null;
+}
+
+// Ekstraksi angka nominal (mendukung format 15rb, 15k, 1.5jt, 15000)
+function extractNominal(text) {
   const regex = /(\d+(?:[.,]\d+)?)\s*(jt|juta|rb|ribu|k)?\b/gi;
   const matches = [...text.matchAll(regex)];
-
-  if (matches.length === 0) {
-    return { error: 'invalid' };
-  }
-
   let bestMatch = null;
   let nominal = 0;
 
@@ -65,12 +66,65 @@ function parseTransactionLocally(text) {
       val = parseInt(rawNum.replace(/[.,]/g, ''), 10);
     }
 
-    // Prioritaskan angka yang punya satuan (rb/k/jt) atau nilai terbesar >= 100
     if (val >= 100 && (!bestMatch || unit || val > nominal)) {
       bestMatch = m[0];
       nominal = val;
     }
   }
+
+  return { bestMatch, nominal };
+}
+
+// Hitung status pemakaian anggaran per kategori
+async function checkCategoryBudgetStatus(kategori) {
+  const { data: budget } = await supabaseAdmin
+    .from('anggaran_kategori')
+    .select('*')
+    .eq('kategori', kategori)
+    .maybeSingle();
+
+  if (!budget) return null;
+
+  const startIso = getStartDateWIB(budget.periode);
+  const { data: txs } = await supabaseAdmin
+    .from('kas_tunai')
+    .select('nominal')
+    .eq('tipe', 'pengeluaran')
+    .eq('kategori', kategori)
+    .gte('created_at', startIso);
+
+  const terpakai = (txs || []).reduce((sum, item) => sum + (Number(item.nominal) || 0), 0);
+  const limit = Number(budget.nominal_limit) || 0;
+  const sisa = limit - terpakai;
+  const labelPeriode = budget.periode === 'bulanan' ? 'bulan ini' : 'hari ini';
+
+  return {
+    kategori,
+    periode: budget.periode,
+    labelPeriode,
+    limit,
+    terpakai,
+    sisa,
+  };
+}
+
+async function parseWithGeminiFallback(prompt) {
+  for (const modelName of GEMINI_MODELS) {
+    try {
+      const model = genAI.getGenerativeModel({ model: modelName });
+      const result = await model.generateContent(prompt);
+      const rawResponse = result.response.text().replace(/```json|```/g, '').trim();
+      return JSON.parse(rawResponse);
+    } catch (error) {
+      console.warn(`Model ${modelName} dilewati (${error?.status || error?.message})`);
+    }
+  }
+  return null;
+}
+
+// Parser lokal cadangan jika server AI Google sedang padat
+function parseTransactionLocally(text) {
+  const { bestMatch, nominal } = extractNominal(text);
 
   if (!bestMatch || nominal < 100) {
     return { error: 'invalid' };
@@ -78,24 +132,21 @@ function parseTransactionLocally(text) {
 
   const lower = text.toLowerCase();
   let tipe = 'pengeluaran';
-  let kategori = 'Lainnya';
+  let kategori = 'Kebutuhan';
 
-  if (/\b(nabung|tabung|seabank|bibit|invest|rekening|simpan)\b/i.test(lower)) {
+  if (/\b(nabung|tabung|tabungan|seabank|bibit|invest|rekening|simpan)\b/i.test(lower)) {
     tipe = 'menabung';
-    kategori = 'Tabungan & Investasi';
+    kategori = 'Uang Tabungan';
   } else if (/\b(dapat|terima|gaji|bayaran|pemasukan|bonus|fee|cair|masuk)\b/i.test(lower)) {
     tipe = 'pemasukan';
-    kategori = 'Pemasukan';
-  } else if (/\b(kopi|makan|minum|nasi|es|jajan|ayam|bakso|mie|sarapan|roti|teh|galon|warung|cafe)\b/i.test(lower)) {
-    kategori = 'Makanan & Minuman';
-  } else if (/\b(bensin|pertalite|pertamax|parkir|ojek|gojek|grab|maxim|tol|servis|oli)\b/i.test(lower)) {
-    kategori = 'Transportasi';
-  } else if (/\b(obat|dokter|apotek|klinik|vitamin|sakit)\b/i.test(lower)) {
-    kategori = 'Kesehatan';
-  } else if (/\b(nonton|bioskop|game|netflix|spotify|hangout|main)\b/i.test(lower)) {
-    kategori = 'Hiburan';
-  } else if (/\b(beli|baju|celana|sepatu|shopee|tokopedia|sabun|skincare|paket|pulsa|kuota)\b/i.test(lower)) {
-    kategori = 'Belanja';
+    kategori = 'Uang Masuk';
+  } else if (
+    /\b(jajan|kopi|es|boba|cemilan|snack|nonton|bioskop|game|netflix|spotify|hangout|nongkrong|cafe|roti|teh|bakso|mie|seblak|gorengan)\b/i.test(
+      lower
+    )
+  ) {
+    tipe = 'pengeluaran';
+    kategori = 'Fun Money';
   }
 
   const cleanedDesc = text
@@ -154,53 +205,183 @@ export async function POST(req) {
       return NextResponse.json({ ok: true });
     }
 
+    // 1. Perintah /start
     if (command === '/start') {
       await sendTelegramMessage(
         chatId,
         '👋 Halo! Bot Kas Tunai siap.\n\n' +
-          '*Cara catat transaksi:*\n' +
-          '• _Beli es kopi susu 18rb_\n' +
-          '• _Nabung ke SeaBank 50rb_\n' +
-          '• _Dapat bayaran desain 500rb_\n\n' +
-          '*Perintah cepat:*\n' +
-          '• `/saldo` — Cek sisa kas tunai & tabungan\n' +
+          '*Pos Kategori Otomatis:*\n' +
+          '• 🟢 *Uang Masuk* — _Dapat bayaran desain 500rb_\n' +
+          '• 🎉 *Fun Money* — _Beli es kopi susu 15rb_\n' +
+          '• 🛒 *Kebutuhan* — _Isi bensin 20rb / Belanja bulanan 150rb_\n' +
+          '• 🔵 *Uang Tabungan* — _Nabung ke SeaBank 50rb_\n\n' +
+          '*Atur Jatah / Limit Pengeluaran:*\n' +
+          '• `/limit` — Cek semua jatah & sisa anggaran\n' +
+          '• `/limit fun 15rb` — Set jatah Fun Money harian\n' +
+          '• `/limit kebutuhan 500rb bulanan` — Set jatah Kebutuhan bulanan\n' +
+          '• `/hapuslimit fun` — Hapus batas kategori\n\n' +
+          '*Perintah lainnya:*\n' +
+          '• `/saldo` — Cek rincian saldo per pos\n' +
           '• `/hapus` — Batalkan transaksi terakhir'
       );
       return NextResponse.json({ ok: true });
     }
 
-    if (command === '/saldo') {
-      const { data, error: fetchError } = await supabaseAdmin
-        .from('kas_tunai')
-        .select('nominal, tipe');
+    // 2. Perintah /limit
+    if (command === '/limit' || command.startsWith('/limit ')) {
+      const arg = userText.slice(6).trim();
 
-      if (fetchError) throw new Error(`Database Error: ${fetchError.message}`);
+      if (!arg) {
+        const { data: budgets, error: budgetErr } = await supabaseAdmin
+          .from('anggaran_kategori')
+          .select('*')
+          .order('kategori', { ascending: true });
 
-      let totalPemasukan = 0;
-      let totalPengeluaran = 0;
-      let totalTabungan = 0;
+        if (budgetErr) throw new Error(`Database Error: ${budgetErr.message}`);
 
-      for (const item of data || []) {
-        const nilai = Number(item.nominal) || 0;
-        if (item.tipe === 'pemasukan') totalPemasukan += nilai;
-        else if (item.tipe === 'pengeluaran') totalPengeluaran += nilai;
-        else if (item.tipe === 'menabung') totalTabungan += nilai;
+        if (!budgets || budgets.length === 0) {
+          await sendTelegramMessage(
+            chatId,
+            'ℹ️ Belum ada jatah anggaran yang diatur.\n\n' +
+              'Contoh cara mengatur:\n' +
+              '• `/limit fun 15rb` *(jatah jajan harian)*\n' +
+              '• `/limit kebutuhan 500rb bulanan` *(jatah kebutuhan bulanan)*'
+          );
+          return NextResponse.json({ ok: true });
+        }
+
+        let lines = ['🎯 *Status Jatah Anggaranmu*\n'];
+
+        for (const b of budgets) {
+          const status = await checkCategoryBudgetStatus(b.kategori);
+          if (!status) continue;
+
+          const ikon =
+            status.sisa < 0
+              ? '🚨'
+              : status.sisa <= status.limit * 0.2
+              ? '⚠️'
+              : '🟢';
+
+          const ketSisa =
+            status.sisa < 0
+              ? `Over ${formatRupiah(Math.abs(status.sisa))}`
+              : `Sisa ${formatRupiah(status.sisa)}`;
+
+          lines.push(
+            `${ikon} *${status.kategori}* _(${status.periode})_\n` +
+              `   Terpakai: ${formatRupiah(status.terpakai)} / ${formatRupiah(status.limit)} (${ketSisa})`
+          );
+        }
+
+        await sendTelegramMessage(chatId, lines.join('\n\n'));
+        return NextResponse.json({ ok: true });
       }
 
-      const sisaKasTunai = totalPemasukan - totalPengeluaran - totalTabungan;
+      const periode = arg.toLowerCase().includes('bulanan') ? 'bulanan' : 'harian';
+      const { bestMatch, nominal } = extractNominal(arg);
+      const kategori = mapKeywordToCategory(arg);
+
+      if (!kategori || !bestMatch || nominal < 100) {
+        await sendTelegramMessage(
+          chatId,
+          '⚠️ Format belum tepat. Gunakan format:\n' +
+            '`/limit [fun/kebutuhan] [nominal] [harian/bulanan]`\n\n' +
+            '*Contoh:*\n' +
+            '• `/limit fun 15rb`\n' +
+            '• `/limit kebutuhan 500rb bulanan`'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const { error: upsertErr } = await supabaseAdmin
+        .from('anggaran_kategori')
+        .upsert(
+          {
+            kategori,
+            nominal_limit: nominal,
+            periode,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'kategori' }
+        );
+
+      if (upsertErr) throw new Error(`Database Error: ${upsertErr.message}`);
 
       await sendTelegramMessage(
         chatId,
-        `📊 *Ringkasan Saldo Kas Tunai*\n\n` +
-          `💵 *Sisa Kas Tunai:* ${formatRupiah(sisaKasTunai)}\n` +
-          `🏦 *Total Tabungan:* ${formatRupiah(totalTabungan)}\n` +
-          `───────────────\n` +
-          `🟢 Total Pemasukan: ${formatRupiah(totalPemasukan)}\n` +
-          `🔴 Total Pengeluaran: ${formatRupiah(totalPengeluaran)}`
+        `✅ *Jatah Anggaran Disimpan!*\n\n` +
+          `*Pos:* ${kategori}\n` +
+          `*Batas:* ${formatRupiah(nominal)} / ${periode}`
       );
       return NextResponse.json({ ok: true });
     }
 
+    // 3. Perintah /hapuslimit
+    if (command.startsWith('/hapuslimit')) {
+      const arg = userText.slice(11).trim();
+      const kategori = mapKeywordToCategory(arg);
+
+      if (!kategori) {
+        await sendTelegramMessage(
+          chatId,
+          '⚠️ Sebutkan pos yang ingin dihapus batasnya, contoh: `/hapuslimit fun` atau `/hapuslimit kebutuhan`'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      await supabaseAdmin.from('anggaran_kategori').delete().eq('kategori', kategori);
+      await sendTelegramMessage(chatId, `🗑️ Batas anggaran untuk *${kategori}* telah dihapus.`);
+      return NextResponse.json({ ok: true });
+    }
+
+    // 4. Perintah /saldo
+    if (command === '/saldo') {
+      const { data, error: fetchError } = await supabaseAdmin
+        .from('kas_tunai')
+        .select('nominal, tipe, kategori');
+
+      if (fetchError) throw new Error(`Database Error: ${fetchError.message}`);
+
+      let totalUangMasuk = 0;
+      let totalFunMoney = 0;
+      let totalKebutuhan = 0;
+      let totalPengeluaranLain = 0;
+      let totalUangTabungan = 0;
+
+      for (const item of data || []) {
+        const nilai = Number(item.nominal) || 0;
+        if (item.tipe === 'pemasukan') {
+          totalUangMasuk += nilai;
+        } else if (item.tipe === 'menabung') {
+          totalUangTabungan += nilai;
+        } else if (item.tipe === 'pengeluaran') {
+          if (item.kategori === 'Fun Money') totalFunMoney += nilai;
+          else if (item.kategori === 'Kebutuhan') totalKebutuhan += nilai;
+          else totalPengeluaranLain += nilai;
+        }
+      }
+
+      const totalSemuaPengeluaran = totalFunMoney + totalKebutuhan + totalPengeluaranLain;
+      const sisaKasTunai = totalUangMasuk - totalSemuaPengeluaran - totalUangTabungan;
+
+      await sendTelegramMessage(
+        chatId,
+        `📊 *Ringkasan Saldo per Pos*\n\n` +
+          `💵 *Sisa Kas Tunai:* ${formatRupiah(sisaKasTunai)}\n` +
+          `🏦 *Uang Tabungan:* ${formatRupiah(totalUangTabungan)}\n` +
+          `───────────────\n` +
+          `🟢 Uang Masuk: ${formatRupiah(totalUangMasuk)}\n` +
+          `🎉 Fun Money (Jajan): ${formatRupiah(totalFunMoney)}\n` +
+          `🛒 Kebutuhan: ${formatRupiah(totalKebutuhan)}` +
+          (totalPengeluaranLain > 0
+            ? `\n📦 Pengeluaran Lama: ${formatRupiah(totalPengeluaranLain)}`
+            : '')
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    // 5. Perintah /hapus
     if (command === '/hapus') {
       const { data: latestData, error: findError } = await supabaseAdmin
         .from('kas_tunai')
@@ -229,32 +410,33 @@ export async function POST(req) {
         `🗑️ *Transaksi Terakhir Dihapus!*\n\n` +
           `*Nominal:* ${formatRupiah(lastTx.nominal)}\n` +
           `*Keterangan:* ${lastTx.deskripsi}\n` +
-          `*Kategori:* ${lastTx.kategori} (${lastTx.tipe})`
+          `*Pos:* ${lastTx.kategori}`
       );
       return NextResponse.json({ ok: true });
     }
 
+    // 6. Pencatatan Transaksi Otomatis
     const prompt = `
     Kamu adalah sistem backend pencatat keuangan kas tunai fisik. Ekstrak pesan pengguna menjadi JSON murni tanpa markdown.
     
     Format JSON wajib:
     {
-      "nominal": angka integer (contoh: 25000),
-      "kategori": "Makanan & Minuman" | "Transportasi" | "Hiburan" | "Belanja" | "Kesehatan" | "Tabungan & Investasi" | "Pemasukan" | "Lainnya",
-      "tipe": "pengeluaran" | "pemasukan" | "menabung",
+      "nominal": angka integer (contoh: 15000),
+      "kategori": "Uang Masuk" | "Fun Money" | "Kebutuhan" | "Uang Tabungan",
+      "tipe": "pemasukan" | "pengeluaran" | "menabung",
       "deskripsi": "deskripsi singkat dan rapi"
     }
 
-    Aturan Logika:
-    - Jika pesan bermakna memindahkan uang tunai ke rekening bank, menabung, atau investasi, gunakan tipe "menabung" dan kategori "Tabungan & Investasi".
-    - Jika membelanjakan/mengeluarkan uang, gunakan tipe "pengeluaran".
-    - Jika menerima uang tunai/pendapatan, gunakan tipe "pemasukan" dan kategori "Pemasukan".
+    Aturan Logika Pemilihan Pos:
+    - "Uang Masuk" (tipe: "pemasukan"): Semua uang masuk, gaji, bayaran desain, bonus, atau pendapatan.
+    - "Fun Money" (tipe: "pengeluaran"): Uang jajan, kopi, camilan, minuman kekinian, nongkrong, game, atau hiburan.
+    - "Kebutuhan" (tipe: "pengeluaran"): Belanja bulanan, bahan pokok, bensin, parkir, makan utama harian, pulsa, kuota, obat, atau keperluan rumah tangga.
+    - "Uang Tabungan" (tipe: "menabung"): Memindahkan uang ke tabungan, rekening bank, atau investasi.
     - Jika pesan tidak mengandung transaksi keuangan sama sekali, kembalikan: {"error": "invalid"}
 
     Pesan pengguna: "${userText}"
     `;
 
-    // Coba rangkaian model Gemini terlebih dahulu; jika semua padat, pakai parser lokal
     let parsed = await parseWithGeminiFallback(prompt);
     if (!parsed) {
       parsed = parseTransactionLocally(userText);
@@ -284,17 +466,40 @@ export async function POST(req) {
     }
 
     const badge =
-      parsed.tipe === 'pemasukan'
-        ? '🟢 PEMASUKAN'
-        : parsed.tipe === 'menabung'
-        ? '🔵 MENABUNG'
-        : '🔴 PENGELUARAN';
+      parsed.kategori === 'Uang Masuk'
+        ? '🟢 UANG MASUK'
+        : parsed.kategori === 'Uang Tabungan'
+        ? '🔵 UANG TABUNGAN'
+        : parsed.kategori === 'Fun Money'
+        ? '🎉 FUN MONEY (JAJAN)'
+        : '🛒 KEBUTUHAN';
 
-    const modeNote = parsed.isFallback ? '\n\n_⚡ Dicatat via mode cepat_' : '';
+    // Cek peringatan limit otomatis jika transaksi berupa pengeluaran
+    let budgetAlert = '';
+    if (parsed.tipe === 'pengeluaran') {
+      const status = await checkCategoryBudgetStatus(parsed.kategori);
+      if (status) {
+        if (status.sisa < 0) {
+          budgetAlert =
+            `\n\n🚨 *PERINGATAN OVER LIMIT!*\n` +
+            `Jatah *${status.kategori}* ${status.labelPeriode} (${formatRupiah(status.limit)}) sudah terlewati sebesar *${formatRupiah(Math.abs(status.sisa))}*!`;
+        } else if (status.sisa <= status.limit * 0.2) {
+          budgetAlert =
+            `\n\n⚠️ *Jatah Hampir Habis!*\n` +
+            `Sisa jatah *${status.kategori}* ${status.labelPeriode} tinggal *${formatRupiah(status.sisa)}* dari ${formatRupiah(status.limit)}.`;
+        } else {
+          budgetAlert =
+            `\n\n🛡️ *Jatah ${status.kategori} (${status.periode}):*\n` +
+            `Terpakai ${formatRupiah(status.terpakai)} / ${formatRupiah(status.limit)} (Sisa *${formatRupiah(status.sisa)}*)`;
+        }
+      }
+    }
+
+    const modeNote = parsed.isFallback ? '\n_⚡ Dicatat via mode cepat_' : '';
 
     await sendTelegramMessage(
       chatId,
-      `✅ *Tercatat di Kas Tunai!*\n\n${badge}\n*Nominal:* ${formatRupiah(parsed.nominal)}\n*Keterangan:* ${cleanDeskripsi}\n*Kategori:* ${parsed.kategori}${modeNote}`
+      `✅ *Tercatat di Kas Tunai!*\n\n${badge}\n*Nominal:* ${formatRupiah(parsed.nominal)}\n*Keterangan:* ${cleanDeskripsi}${budgetAlert}${modeNote}`
     );
 
     return NextResponse.json({ ok: true });
