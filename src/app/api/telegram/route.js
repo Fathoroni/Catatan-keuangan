@@ -24,7 +24,6 @@ function formatRupiah(nominal) {
   }).format(Number(nominal) || 0);
 }
 
-// Menghitung awal hari atau awal bulan berdasarkan zona waktu WIB (UTC+7)
 function getStartDateWIB(periode) {
   const now = new Date();
   const wibOffsetMs = 7 * 60 * 60 * 1000;
@@ -38,7 +37,6 @@ function getStartDateWIB(periode) {
   return new Date(wibNow.getTime() - wibOffsetMs).toISOString();
 }
 
-// Pemetaan kata kunci perintah /limit ke kategori baku
 function mapKeywordToCategory(keyword) {
   const k = keyword.toLowerCase();
   if (/(fun|jajan|kopi|hiburan|main)/.test(k)) return 'Fun Money';
@@ -46,7 +44,6 @@ function mapKeywordToCategory(keyword) {
   return null;
 }
 
-// Ekstraksi angka nominal (mendukung format 15rb, 15k, 1.5jt, 15000)
 function extractNominal(text) {
   const regex = /(\d+(?:[.,]\d+)?)\s*(jt|juta|rb|ribu|k)?\b/gi;
   const matches = [...text.matchAll(regex)];
@@ -75,7 +72,6 @@ function extractNominal(text) {
   return { bestMatch, nominal };
 }
 
-// Hitung status pemakaian anggaran per kategori
 async function checkCategoryBudgetStatus(kategori) {
   const { data: budget } = await supabaseAdmin
     .from('anggaran_kategori')
@@ -122,7 +118,6 @@ async function parseWithGeminiFallback(prompt) {
   return null;
 }
 
-// Parser lokal cadangan jika server AI Google sedang padat
 function parseTransactionLocally(text) {
   const { bestMatch, nominal } = extractNominal(text);
 
@@ -205,7 +200,6 @@ export async function POST(req) {
       return NextResponse.json({ ok: true });
     }
 
-    // 1. Perintah /start
     if (command === '/start') {
       await sendTelegramMessage(
         chatId,
@@ -227,7 +221,6 @@ export async function POST(req) {
       return NextResponse.json({ ok: true });
     }
 
-    // 2. Perintah /limit
     if (command === '/limit' || command.startsWith('/limit ')) {
       const arg = userText.slice(6).trim();
 
@@ -263,4 +256,83 @@ export async function POST(req) {
               ? '⚠️'
               : '🟢';
 
-          const ket
+          const ketSisa =
+            status.sisa < 0
+              ? `Over ${formatRupiah(Math.abs(status.sisa))}`
+              : `Sisa ${formatRupiah(status.sisa)}`;
+
+          lines.push(
+            `${ikon} *${status.kategori}* _(${status.periode})_\n` +
+              `   Terpakai: ${formatRupiah(status.terpakai)} / ${formatRupiah(status.limit)} (${ketSisa})`
+          );
+        }
+
+        await sendTelegramMessage(chatId, lines.join('\n\n'));
+        return NextResponse.json({ ok: true });
+      }
+
+      const periode = arg.toLowerCase().includes('bulanan') ? 'bulanan' : 'harian';
+      const { bestMatch, nominal } = extractNominal(arg);
+      const kategori = mapKeywordToCategory(arg);
+
+      if (!kategori || !bestMatch || nominal < 100) {
+        await sendTelegramMessage(
+          chatId,
+          '⚠️ Format belum tepat. Gunakan format:\n' +
+            '`/limit [fun/kebutuhan] [nominal] [harian/bulanan]`\n\n' +
+            '*Contoh:*\n' +
+            '• `/limit fun 15rb`\n' +
+            '• `/limit kebutuhan 500rb bulanan`'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const { error: upsertErr } = await supabaseAdmin
+        .from('anggaran_kategori')
+        .upsert(
+          {
+            kategori,
+            nominal_limit: nominal,
+            periode,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'kategori' }
+        );
+
+      if (upsertErr) throw new Error(`Database Error: ${upsertErr.message}`);
+
+      await sendTelegramMessage(
+        chatId,
+        `✅ *Jatah Anggaran Disimpan!*\n\n` +
+          `*Pos:* ${kategori}\n` +
+          `*Batas:* ${formatRupiah(nominal)} / ${periode}`
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    if (command.startsWith('/hapuslimit')) {
+      const arg = userText.slice(11).trim();
+      const kategori = mapKeywordToCategory(arg);
+
+      if (!kategori) {
+        await sendTelegramMessage(
+          chatId,
+          '⚠️ Sebutkan pos yang ingin dihapus batasnya, contoh: `/hapuslimit fun` atau `/hapuslimit kebutuhan`'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      await supabaseAdmin.from('anggaran_kategori').delete().eq('kategori', kategori);
+      await sendTelegramMessage(chatId, `🗑️ Batas anggaran untuk *${kategori}* telah dihapus.`);
+      return NextResponse.json({ ok: true });
+    }
+
+    if (command === '/saldo') {
+      const { data, error: fetchError } = await supabaseAdmin
+        .from('kas_tunai')
+        .select('nominal, tipe, kategori');
+
+      if (fetchError) throw new Error(`Database Error: ${fetchError.message}`);
+
+      let totalUangMasuk = 0;
+      let totalFun
