@@ -43,7 +43,6 @@ function formatRupiah(nominal) {
   }).format(Number(nominal) || 0);
 }
 
-// Dipanggil hanya di dalam effect/event handler agar aman dari prerender Next.js 16
 function computeStartDateWIB(periode) {
   const now = new Date();
   const wibOffsetMs = 7 * 60 * 60 * 1000;
@@ -76,9 +75,10 @@ export default function DashboardKasTunai() {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState('');
 
-  // Data transaksi, anggaran, dan batas waktu reset WIB
+  // Data utama
   const [transactions, setTransactions] = useState([]);
   const [budgets, setBudgets] = useState([]);
+  const [savingGoals, setSavingGoals] = useState([]);
   const [startDates, setStartDates] = useState({ harian: null, bulanan: null });
   const [loadingData, setLoadingData] = useState(false);
 
@@ -94,6 +94,14 @@ export default function DashboardKasTunai() {
   const [budgetPeriode, setBudgetPeriode] = useState('harian');
   const [savingBudget, setSavingBudget] = useState(false);
   const [budgetNotif, setBudgetNotif] = useState('');
+
+  // State form Target Tabungan (Saving Goals)
+  const [goalNameInput, setGoalNameInput] = useState('');
+  const [goalTargetInput, setGoalTargetInput] = useState('');
+  const [goalInitialInput, setGoalInitialInput] = useState('');
+  const [savingGoalForm, setSavingGoalForm] = useState(false);
+  const [goalNotif, setGoalNotif] = useState('');
+  const [depositInputs, setDepositInputs] = useState({});
 
   // Filter riwayat transaksi
   const [filterPos, setFilterPos] = useState('Semua');
@@ -117,13 +125,12 @@ export default function DashboardKasTunai() {
     if (!session) return;
     setLoadingData(true);
 
-    // Hitung waktu reset harian & bulanan WIB di sisi client
     setStartDates({
       harian: computeStartDateWIB('harian'),
       bulanan: computeStartDateWIB('bulanan'),
     });
 
-    const [txRes, budgetRes] = await Promise.all([
+    const [txRes, budgetRes, goalRes] = await Promise.all([
       supabase
         .from('kas_tunai')
         .select('*')
@@ -132,14 +139,15 @@ export default function DashboardKasTunai() {
         .from('anggaran_kategori')
         .select('*')
         .order('kategori', { ascending: true }),
+      supabase
+        .from('target_tabungan')
+        .select('*')
+        .order('created_at', { ascending: true }),
     ]);
 
-    if (!txRes.error && txRes.data) {
-      setTransactions(txRes.data);
-    }
-    if (!budgetRes.error && budgetRes.data) {
-      setBudgets(budgetRes.data);
-    }
+    if (!txRes.error && txRes.data) setTransactions(txRes.data);
+    if (!budgetRes.error && budgetRes.data) setBudgets(budgetRes.data);
+    if (!goalRes.error && goalRes.data) setSavingGoals(goalRes.data);
 
     setLoadingData(false);
   }, [session]);
@@ -158,6 +166,11 @@ export default function DashboardKasTunai() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'anggaran_kategori' },
+        () => fetchAllData()
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'target_tabungan' },
         () => fetchAllData()
       )
       .subscribe();
@@ -264,6 +277,76 @@ export default function DashboardKasTunai() {
     }
   }
 
+  async function handleAddGoal(e) {
+    e.preventDefault();
+    const targetVal = parseInt(goalTargetInput.replace(/\D/g, ''), 10);
+    const initialVal = parseInt(goalInitialInput.replace(/\D/g, ''), 10) || 0;
+    if (!goalNameInput.trim() || !targetVal || targetVal < 1000) return;
+
+    setSavingGoalForm(true);
+    setGoalNotif('');
+
+    const status = initialVal >= targetVal ? 'tercapai' : 'aktif';
+    const { error } = await supabase.from('target_tabungan').insert([
+      {
+        nama_target: goalNameInput.trim(),
+        nominal_target: targetVal,
+        nominal_terkumpul: initialVal,
+        status,
+      },
+    ]);
+
+    if (!error) {
+      setGoalNameInput('');
+      setGoalTargetInput('');
+      setGoalInitialInput('');
+      setGoalNotif('Target tabungan baru ditambahkan!');
+      await fetchAllData();
+      setTimeout(() => setGoalNotif(''), 3000);
+    }
+    setSavingGoalForm(false);
+  }
+
+  async function handleDepositGoal(goal) {
+    const rawVal = depositInputs[goal.id] || '';
+    const addAmount = parseInt(rawVal.replace(/\D/g, ''), 10);
+    if (!addAmount || addAmount < 100) return;
+
+    const newTotal = Number(goal.nominal_terkumpul) + addAmount;
+    const newStatus = newTotal >= Number(goal.nominal_target) ? 'tercapai' : 'aktif';
+
+    await Promise.all([
+      supabase
+        .from('target_tabungan')
+        .update({
+          nominal_terkumpul: newTotal,
+          status: newStatus,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', goal.id),
+      supabase.from('kas_tunai').insert([
+        {
+          nominal: addAmount,
+          kategori: 'Uang Tabungan',
+          tipe: 'menabung',
+          deskripsi: `Tabungan: ${goal.nama_target}`,
+        },
+      ]),
+    ]);
+
+    setDepositInputs((prev) => ({ ...prev, [goal.id]: '' }));
+    setGoalNotif(`+${formatRupiah(addAmount)} disetor ke ${goal.nama_target}!`);
+    await fetchAllData();
+    setTimeout(() => setGoalNotif(''), 3000);
+  }
+
+  async function handleDeleteGoal(id) {
+    const { error } = await supabase.from('target_tabungan').delete().eq('id', id);
+    if (!error) {
+      await fetchAllData();
+    }
+  }
+
   let totalUangMasuk = 0;
   let totalPengeluaran = 0;
   let totalUangTabungan = 0;
@@ -332,7 +415,7 @@ export default function DashboardKasTunai() {
         <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
           <h1 className="text-xl font-bold text-slate-900">Kas Tunai</h1>
           <p className="text-sm text-slate-500 mt-1 mb-6">
-            Masuk untuk mengelola catatan dan jatah anggaran.
+            Masuk untuk mengelola catatan, jatah anggaran, dan target tabungan.
           </p>
 
           {authError && (
@@ -439,6 +522,163 @@ export default function DashboardKasTunai() {
           </div>
         </section>
 
+        {/* Target Tabungan (Saving Goals) */}
+        <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                🎯 Target Tabungan (Saving Goals)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Tetapkan tujuan tabungan dan setor dana langsung dari sini atau lewat Telegram.
+              </p>
+            </div>
+            {goalNotif && (
+              <span className="text-xs font-medium text-sky-700 bg-sky-50 border border-sky-200 px-3 py-1 rounded-full">
+                {goalNotif}
+              </span>
+            )}
+          </div>
+
+          {savingGoals.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+              {savingGoals.map((goal) => {
+                const terkumpul = Number(goal.nominal_terkumpul) || 0;
+                const target = Number(goal.nominal_target) || 0;
+                const pct =
+                  target > 0 ? Math.min(Math.round((terkumpul / target) * 100), 100) : 0;
+                const isDone = terkumpul >= target;
+
+                return (
+                  <div
+                    key={goal.id}
+                    className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 flex flex-col justify-between gap-3"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-bold text-slate-900">
+                            {goal.nama_target}
+                          </span>
+                          <span
+                            className={`text-[11px] px-2 py-0.5 rounded-full border ${
+                              isDone
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-sky-50 text-sky-700 border-sky-200'
+                            }`}
+                          >
+                            {isDone ? '✅ Tercapai' : '🔵 Berjalan'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteGoal(goal.id)}
+                          className="text-xs text-slate-400 hover:text-rose-600"
+                        >
+                          Hapus
+                        </button>
+                      </div>
+
+                      <p className="text-xs text-slate-600 mt-1.5">
+                        Terkumpul <span className="font-semibold">{formatRupiah(terkumpul)}</span>{' '}
+                        dari {formatRupiah(target)} ({pct}%)
+                      </p>
+
+                      <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden mt-2.5">
+                        <div
+                          className={`h-full transition-all duration-300 ${
+                            isDone ? 'bg-emerald-600' : 'bg-sky-600'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-2 border-t border-slate-200/70">
+                      <input
+                        type="number"
+                        min="100"
+                        value={depositInputs[goal.id] || ''}
+                        onChange={(e) =>
+                          setDepositInputs((prev) => ({
+                            ...prev,
+                            [goal.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Nominal setor (Rp)"
+                        className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-600"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleDepositGoal(goal)}
+                        className="shrink-0 px-3 py-1.5 bg-sky-700 hover:bg-sky-800 text-white text-xs font-medium rounded-lg transition"
+                      >
+                        + Setor
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleAddGoal}
+            className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
+          >
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Nama Target
+              </label>
+              <input
+                type="text"
+                required
+                value={goalNameInput}
+                onChange={(e) => setGoalNameInput(e.target.value)}
+                placeholder="Contoh: Dana Darurat"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Nominal Target (Rp)
+              </label>
+              <input
+                type="number"
+                min="1000"
+                required
+                value={goalTargetInput}
+                onChange={(e) => setGoalTargetInput(e.target.value)}
+                placeholder="Contoh: 3000000"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Saldo Awal (Opsional)
+              </label>
+              <input
+                type="number"
+                min="0"
+                value={goalInitialInput}
+                onChange={(e) => setGoalInitialInput(e.target.value)}
+                placeholder="0"
+                className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={savingGoalForm}
+              className="w-full py-2 px-4 bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white text-sm font-medium rounded-xl transition"
+            >
+              {savingGoalForm ? 'Menyimpan...' : '+ Buat Target'}
+            </button>
+          </form>
+        </section>
+
         {/* Monitoring & Pengaturan Jatah Anggaran */}
         <section className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
@@ -457,7 +697,6 @@ export default function DashboardKasTunai() {
             )}
           </div>
 
-          {/* Progress Bars */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
             {budgetCards.map((card) => {
               const barColor = card.isOver
@@ -542,7 +781,6 @@ export default function DashboardKasTunai() {
             })}
           </div>
 
-          {/* Form Input Jatah Baru */}
           <form
             onSubmit={handleSaveBudget}
             className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-4 gap-3 items-end"
